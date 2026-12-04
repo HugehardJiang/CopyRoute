@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CopyRoute
 // @namespace    https://github.com/HugehardJiang/CopyRoute
-// @version      1.2.6
+// @version      1.2.7
 // @description  原生路线回放、坐标转换、双向等速真实位置切回与 NEU 打卡点位过滤（适配 iOS/macOS Safari Userscripts / Stay / Tampermonkey）
 // @author       HugehardJiang
 // @match        *://*/*
@@ -1570,7 +1570,7 @@
         var hookedJsonParse = maskFn(function parse(text, reviver) {
           var res = origJsonParse.apply(root.JSON, arguments);
           if (!reviver && isActiveUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
-            patchObj(res, rfLastUrl || 'JSON.parse');
+            patchObj(res, 'JSON.parse');
           }
           return res;
         }, 'parse');
@@ -1581,47 +1581,6 @@
           try { root.JSON.parse = hookedJsonParse; } catch (e2) {}
         }
       }
-
-      try {
-        if (root.XMLHttpRequest && root.XMLHttpRequest.prototype && typeof root.XMLHttpRequest.prototype.open === 'function') {
-          var origXhrOpen = root.XMLHttpRequest.prototype.open;
-          if (!origXhrOpen.__copyRouteRfHooked) {
-            var wrappedXhrOpen = maskFn(function open(method, url) {
-              if (isActiveUrl()) {
-                try { rfLastUrl = String(url || '').split('?')[0]; } catch (e) {}
-              }
-              return origXhrOpen.apply(this, arguments);
-            }, 'open');
-            wrappedXhrOpen.__copyRouteRfHooked = true;
-            Object.defineProperty(root.XMLHttpRequest.prototype, 'open', {
-              value: wrappedXhrOpen,
-              writable: true,
-              configurable: true
-            });
-          }
-        }
-      } catch (e) {}
-
-      try {
-        if (typeof root.fetch === 'function' && !root.fetch.__copyRouteRfHooked) {
-          var origFetch = root.fetch;
-          var wrappedFetch = maskFn(function fetch(input) {
-            if (isActiveUrl()) {
-              try {
-                var reqUrl = input && typeof input === 'object' && input.url ? input.url : input;
-                rfLastUrl = String(reqUrl || '').split('?')[0];
-              } catch (e) {}
-            }
-            return origFetch.apply(root, arguments);
-          }, 'fetch');
-          wrappedFetch.__copyRouteRfHooked = true;
-          Object.defineProperty(root, 'fetch', {
-            value: wrappedFetch,
-            writable: true,
-            configurable: true
-          });
-        }
-      } catch (e) {}
     }
 
     function applyConfig(nextCfg) {
@@ -1740,6 +1699,7 @@
     var pendingOnce = new Set();
     var nextWatchId = 1;
     var nativeWatchId = null;
+    var deliverCount = 0;
     var onRealFixCb = null;
     var onPermissionErrorCb = null;
 
@@ -1757,9 +1717,7 @@
     }
 
     function makePosition(st) {
-      var coordsProto = root.GeolocationCoordinates && root.GeolocationCoordinates.prototype
-        ? root.GeolocationCoordinates.prototype : Object.prototype;
-      var coords = Object.create(coordsProto);
+      // Build plain own-property objects to avoid WebKit prototype Illegal invocation on floorLevel/etc.
       var data = {
         latitude: st.latitude,
         longitude: st.longitude,
@@ -1769,33 +1727,15 @@
         heading: st.heading,
         speed: st.speed
       };
-      Object.keys(data).forEach(function (k) {
-        Object.defineProperty(coords, k, {
-          get: maskNative(function () { return data[k]; }, 'get ' + k),
-          enumerable: true,
-          configurable: true
-        });
-      });
+      var coords = Object.assign({}, data);
       Object.defineProperty(coords, 'toJSON', {
         value: maskNative(function toJSON() { return Object.assign({}, data); }, 'toJSON'),
         enumerable: false,
         configurable: true
       });
 
-      var posProto = root.GeolocationPosition && root.GeolocationPosition.prototype
-        ? root.GeolocationPosition.prototype : Object.prototype;
-      var pos = Object.create(posProto);
       var ts = Date.now();
-      Object.defineProperty(pos, 'coords', {
-        get: maskNative(function () { return coords; }, 'get coords'),
-        enumerable: true,
-        configurable: true
-      });
-      Object.defineProperty(pos, 'timestamp', {
-        get: maskNative(function () { return ts; }, 'get timestamp'),
-        enumerable: true,
-        configurable: true
-      });
+      var pos = { coords: coords, timestamp: ts };
       Object.defineProperty(pos, 'toJSON', {
         value: maskNative(function toJSON() { return { coords: coords.toJSON(), timestamp: ts }; }, 'toJSON'),
         enumerable: false,
@@ -2568,6 +2508,7 @@
     var pendingOnce = new Set();
     var nextWatchId = 1;
     var nativeWatchId = null;
+    var deliverCount = 0;
 
     var origGeoObj = win.navigator && win.navigator.geolocation ? win.navigator.geolocation : null;
     var origGeoProto = (win.Geolocation && win.Geolocation.prototype)
@@ -2585,9 +2526,7 @@
     }
 
     function makePosition(st) {
-      var coordsProto = win.GeolocationCoordinates && win.GeolocationCoordinates.prototype
-        ? win.GeolocationCoordinates.prototype : Object.prototype;
-      var coords = Object.create(coordsProto);
+      // Plain own-property objects avoid WebKit GeolocationCoordinates.prototype Illegal invocation (e.g. floorLevel)
       var data = {
         latitude: st.latitude,
         longitude: st.longitude,
@@ -2597,32 +2536,14 @@
         heading: st.heading,
         speed: st.speed
       };
-      Object.keys(data).forEach(function (k) {
-        Object.defineProperty(coords, k, {
-          get: maskNative(function () { return data[k]; }, 'get ' + k),
-          enumerable: true,
-          configurable: true
-        });
-      });
+      var coords = Object.assign({}, data);
       Object.defineProperty(coords, 'toJSON', {
         value: maskNative(function toJSON() { return Object.assign({}, data); }, 'toJSON'),
         enumerable: false,
         configurable: true
       });
-      var posProto = win.GeolocationPosition && win.GeolocationPosition.prototype
-        ? win.GeolocationPosition.prototype : Object.prototype;
-      var pos = Object.create(posProto);
       var ts = Date.now();
-      Object.defineProperty(pos, 'coords', {
-        get: maskNative(function () { return coords; }, 'get coords'),
-        enumerable: true,
-        configurable: true
-      });
-      Object.defineProperty(pos, 'timestamp', {
-        get: maskNative(function () { return ts; }, 'get timestamp'),
-        enumerable: true,
-        configurable: true
-      });
+      var pos = { coords: coords, timestamp: ts };
       Object.defineProperty(pos, 'toJSON', {
         value: maskNative(function toJSON() { return { coords: coords.toJSON(), timestamp: ts }; }, 'toJSON'),
         enumerable: false,
@@ -2664,7 +2585,7 @@
       var now = Date.now();
       if (w.lastDeliveredLat === null || w.lastDeliveredLon === null || !isFinite(targetLat) || !isFinite(targetLon)) {
         clearBridgeTimer(w);
-        try { w.success(rawPos); } catch (e) {}
+        try { w.success(rawPos); deliverCount++; } catch (e) {}
         w.lastDeliveredLat = isFinite(targetLat) ? targetLat : null;
         w.lastDeliveredLon = isFinite(targetLon) ? targetLon : null;
         w.lastDeliveredAt = now;
@@ -2675,7 +2596,7 @@
       var maxStep = Math.max(4.0, MAX_HANDOFF_BRIDGE_SPEED_MPS * dtSec);
       if (dist <= maxStep) {
         clearBridgeTimer(w);
-        try { w.success(rawPos); } catch (e) {}
+        try { w.success(rawPos); deliverCount++; } catch (e) {}
         w.lastDeliveredLat = targetLat;
         w.lastDeliveredLon = targetLon;
         w.lastDeliveredAt = now;
@@ -2690,7 +2611,7 @@
         var stepM = MAX_HANDOFF_BRIDGE_SPEED_MPS * (BRIDGE_TICK_MS / 1000.0);
         if (rem <= stepM) {
           clearBridgeTimer(w);
-          try { w.success(t.rawPos); } catch (e) {}
+          try { w.success(t.rawPos); deliverCount++; } catch (e) {}
           w.lastDeliveredLat = t.lat;
           w.lastDeliveredLon = t.lon;
           w.lastDeliveredAt = Date.now();
@@ -2699,15 +2620,19 @@
         var frac = stepM / rem;
         var nextLat = w.lastDeliveredLat + (t.lat - w.lastDeliveredLat) * frac;
         var nextLon = w.lastDeliveredLon + (t.lon - w.lastDeliveredLon) * frac;
-        try { w.success(cloneWithCoords(t.rawPos, nextLat, nextLon, MAX_HANDOFF_BRIDGE_SPEED_MPS)); } catch (e) {}
+        try { w.success(cloneWithCoords(t.rawPos, nextLat, nextLon, MAX_HANDOFF_BRIDGE_SPEED_MPS)); deliverCount++; } catch (e) {}
         w.lastDeliveredLat = nextLat;
         w.lastDeliveredLon = nextLon;
         w.lastDeliveredAt = Date.now();
       }, BRIDGE_TICK_MS);
     }
 
+    function hasValidCoords() {
+      return !!state.active && isFinite(state.latitude) && isFinite(state.longitude) && (Math.abs(state.latitude) > 1e-5 || Math.abs(state.longitude) > 1e-5);
+    }
+
     function shouldPassthroughNative() {
-      return !state.spoofEnabled || (!!state.useRealLocation && !state.active);
+      return !state.spoofEnabled || !hasValidCoords() || !!state.useRealLocation;
     }
 
     function attachNativeWatcher(w) {
@@ -2759,10 +2684,10 @@
 
     var wrappedGetCurrent = maskNative(function getCurrentPosition(success, error, options) {
       if (shouldPassthroughNative() && origGetCurrent) return origGetCurrent(success, error, options);
-      if (state.active) {
+      if (hasValidCoords()) {
         if (typeof success === 'function') {
           var pos = makePosition(state);
-          win.setTimeout(function () { try { success(pos); } catch (e) {} }, 8);
+          win.setTimeout(function () { try { success(pos); deliverCount++; } catch (e) {} }, 8);
         }
         return;
       }
@@ -2799,13 +2724,13 @@
       watchers.set(id, w);
       if (shouldPassthroughNative() && origWatch) {
         attachNativeWatcher(w);
-      } else if (state.active && typeof success === 'function') {
+      } else if (hasValidCoords() && typeof success === 'function') {
         var pos = makePosition(state);
         w.lastDeliveredLat = state.latitude;
         w.lastDeliveredLon = state.longitude;
         w.lastDeliveredAt = Date.now();
         win.setTimeout(function () {
-          if (watchers.has(id)) { try { success(pos); } catch (e) {} }
+          if (watchers.has(id)) { try { success(pos); deliverCount++; } catch (e) {} }
         }, 10);
       }
       return id;
@@ -2877,7 +2802,7 @@
           else detachNativeWatcher(w);
         });
       }
-      if (state.active) {
+      if (hasValidCoords()) {
         if (pendingOnce.size) {
           var pos = makePosition(state);
           var list = Array.from(pendingOnce);
@@ -2886,7 +2811,7 @@
             if (w.settled) return;
             w.settled = true;
             if (w.timerId !== null) try { win.clearTimeout(w.timerId); } catch (e) {}
-            if (typeof w.success === 'function') try { w.success(pos); } catch (e) {}
+            if (typeof w.success === 'function') try { w.success(pos); deliverCount++; } catch (e) {}
           });
         }
         if (!nowPassthrough) {
@@ -3120,42 +3045,13 @@
       var hookedParse = maskNative(function parse(text, reviver) {
         var res = origJsonParse.apply(win.JSON, arguments);
         if (!reviver && isNeuUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
-          rfPatch(res, rfLastUrl || 'JSON.parse');
+          rfPatch(res, 'JSON.parse');
         }
         return res;
       }, 'parse');
       hookedParse.__copyRouteRfHooked = true;
       try { Object.defineProperty(win.JSON, 'parse', { value: hookedParse, writable: true, configurable: true }); } catch (e) { try { win.JSON.parse = hookedParse; } catch (e2) {} }
     }
-    try {
-      if (win.XMLHttpRequest && win.XMLHttpRequest.prototype && typeof win.XMLHttpRequest.prototype.open === 'function') {
-        var origXhrOpen = win.XMLHttpRequest.prototype.open;
-        if (!origXhrOpen.__copyRouteRfHooked) {
-          var wrappedXhr = maskNative(function open(method, url) {
-            if (isNeuUrl()) { try { rfLastUrl = String(url || '').split('?')[0]; } catch (e) {} }
-            return origXhrOpen.apply(this, arguments);
-          }, 'open');
-          wrappedXhr.__copyRouteRfHooked = true;
-          Object.defineProperty(win.XMLHttpRequest.prototype, 'open', { value: wrappedXhr, writable: true, configurable: true });
-        }
-      }
-    } catch (e) {}
-    try {
-      if (typeof win.fetch === 'function' && !win.fetch.__copyRouteRfHooked) {
-        var origFetch = win.fetch;
-        var wrappedFetch = maskNative(function fetch(input) {
-          if (isNeuUrl()) {
-            try {
-              var u = input && typeof input === 'object' && input.url ? input.url : input;
-              rfLastUrl = String(u || '').split('?')[0];
-            } catch (e) {}
-          }
-          return origFetch.apply(win, arguments);
-        }, 'fetch');
-        wrappedFetch.__copyRouteRfHooked = true;
-        Object.defineProperty(win, 'fetch', { value: wrappedFetch, writable: true, configurable: true });
-      }
-    } catch (e) {}
 
     if (isNeuUrl()) {
       rfSyncStorage();
@@ -3201,7 +3097,7 @@
         rfState.removedMap = Object.create(null);
         rfState.removedIds = [];
         if (isNeuUrl()) { rfHookStore(); rfSweep(); rfSyncStorage(); }
-        sendBack('ack', { ok: true, watchers: watchers.size, rfTelemetry: getRfTelemetry() });
+        sendBack('ack', { ok: true, watchers: watchers.size, deliverCount: deliverCount, rfTelemetry: getRfTelemetry() });
       });
       eventHub.addEventListener(ch + ':native_ctrl', function (ev) {
         var d = parseDetail(ev);
@@ -3243,11 +3139,11 @@
         }
       });
       eventHub.addEventListener(ch + ':ping', function () {
-        sendBack('ack', { ok: true, watchers: watchers.size, rfTelemetry: getRfTelemetry() });
+        sendBack('ack', { ok: true, watchers: watchers.size, deliverCount: deliverCount, rfTelemetry: getRfTelemetry() });
       });
     }
 
-    sendBack('ack', { ok: true, watchers: watchers.size, rfTelemetry: getRfTelemetry() });
+    sendBack('ack', { ok: true, watchers: watchers.size, deliverCount: deliverCount, rfTelemetry: getRfTelemetry() });
     return {
       getWatcherCount: function () { return watchers.size; },
       getRfTelemetry: getRfTelemetry,
@@ -3270,8 +3166,9 @@
     } catch (e) {}
 
     var bridgeStatus = {
-      mode: 'pending', // 'main' | 'fallback' | 'pending'
+      mode: 'pending', // 'direct' | 'bridge' | 'fallback' | 'pending'
       watchers: 0,
+      deliverCount: 0,
       rfTelemetry: { activeOnPage: false, enabled: initData.runFilter.enabled !== false, zoneName: '', cutCount: 0, blockedCount: 0, lastCutAt: '', lastSrc: '', livePointCount: null, removedIds: [], seenPoints: [] }
     };
     var realFixHandler = null;
@@ -3298,8 +3195,9 @@
         var d = null;
         try { d = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail; } catch (e) {}
         if (!d || !d.ok) return;
-        if (bridgeStatus.mode === 'pending') bridgeStatus.mode = 'main';
+        if (bridgeStatus.mode === 'pending') bridgeStatus.mode = 'bridge';
         if (typeof d.watchers === 'number') bridgeStatus.watchers = d.watchers;
+        if (typeof d.deliverCount === 'number') bridgeStatus.deliverCount = d.deliverCount;
         if (d.rfTelemetry) bridgeStatus.rfTelemetry = d.rfTelemetry;
       });
       listenHub.addEventListener(BRIDGE_CH + ':real_fix', function (ev) {
@@ -3319,21 +3217,47 @@
     }
 
     var initGeoSnapshot = { spoofEnabled: initData.config.spoofEnabled !== false, sensorEnabled: initData.config.sensorSynthesis !== false, coordSystem: initData.config.coordSystem || 'WGS84' };
+    var mwDirectRef = null;
+
+    function detectMainWorldTarget(sParent, nonceStr) {
+      try {
+        var ps = document.createElement('script');
+        if (nonceStr) ps.setAttribute('nonce', nonceStr);
+        ps.textContent = 'window.__cr_mw_probe=1;';
+        sParent.appendChild(ps);
+        ps.remove();
+        if (PAGE_WIN.__cr_mw_probe === 1) {
+          try { delete PAGE_WIN.__cr_mw_probe; } catch (e) { PAGE_WIN.__cr_mw_probe = undefined; }
+          return PAGE_WIN;
+        }
+        if (typeof window !== 'undefined' && window.__cr_mw_probe === 1) {
+          try { delete window.__cr_mw_probe; } catch (e) { window.__cr_mw_probe = undefined; }
+          return window;
+        }
+      } catch (e) {}
+      return null;
+    }
+
     function tryInjectMainWorld() {
       try {
         var sParent = document.head || document.documentElement;
         if (!sParent) return false;
-        var s = document.createElement('script');
         var nonceEl = document.querySelector && document.querySelector('script[nonce]');
-        if (nonceEl && (nonceEl.nonce || nonceEl.getAttribute('nonce'))) {
-          s.setAttribute('nonce', nonceEl.nonce || nonceEl.getAttribute('nonce'));
+        var nonceStr = nonceEl ? (nonceEl.nonce || nonceEl.getAttribute('nonce')) : '';
+        var directWin = detectMainWorldTarget(sParent, nonceStr);
+        if (directWin) {
+          bridgeStatus.mode = 'direct';
+          mwDirectRef = installMainWorldCore(directWin, BRIDGE_CH, initGeoSnapshot, initData.runFilter);
+          return true;
         }
+        var s = document.createElement('script');
+        if (nonceStr) s.setAttribute('nonce', nonceStr);
         s.textContent = '(' + installMainWorldCore.toString() + ')(window,' + JSON.stringify(BRIDGE_CH) + ',' + JSON.stringify(initGeoSnapshot) + ',' + JSON.stringify(initData.runFilter) + ');';
         sParent.appendChild(s);
         s.remove();
         bridgeStatus.mode = 'pending';
         dispatchBridge('ping', {});
-        return bridgeStatus.mode === 'main';
+        return bridgeStatus.mode === 'bridge';
       } catch (e) {
         return false;
       }
@@ -3350,7 +3274,7 @@
         try { lateObs.observe(document, { childList: true }); } catch (e) {}
       }
       bridgeStatus.mode = 'fallback';
-      installMainWorldCore(PAGE_WIN, BRIDGE_CH, initGeoSnapshot, initData.runFilter);
+      mwDirectRef = installMainWorldCore(PAGE_WIN, BRIDGE_CH, initGeoSnapshot, initData.runFilter);
     }
 
     var geoShim = {
@@ -3530,6 +3454,7 @@
     }
 
     if (IS_TOP_FRAME) {
+      runTick();
       PAGE_WIN.setInterval(runTick, tickMs);
     }
 
@@ -3537,6 +3462,7 @@
       playback.updateConfig(data.config);
       if (!playback.getRoute() && !playback.getSnapshot().hasStaticPin) {
         syncRouteFromStore(data);
+        runTick();
       }
       var nextRfJson = JSON.stringify(data.runFilter || {});
       if (nextRfJson !== lastRunFilterJson) {
@@ -3978,6 +3904,15 @@
           }
         }
 
+        function bridgeLabelText() {
+          var modeTxt = bridgeStatus.mode === 'direct' ? '主世界直连' : (bridgeStatus.mode === 'bridge' ? '主世界桥接' : '兼容回退');
+          var ok = bridgeStatus.mode === 'direct' || bridgeStatus.mode === 'bridge';
+          return {
+            ok: ok,
+            text: modeTxt + ' · ' + bridgeStatus.watchers + ' 监听 · ' + bridgeStatus.deliverCount + ' 次下发'
+          };
+        }
+
         function escHtml(str) {
           return String(str == null ? '' : str)
             .replace(/&/g, '&amp;')
@@ -4016,7 +3951,7 @@
               '<div class="card">',
               '  <div class="card-hd"><span class="card-ttl">' + escHtml(snap.routeName || (snap.hasStaticPin ? '静态钉点定位' : '尚未加载路线')) + '</span><span class="badge ok" id="ctrl-cs-badge">' + escHtml(cfg.coordSystem) + '</span></div>',
               '  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">',
-              '    <span class="badge ' + (bridgeStatus.mode === 'main' ? 'ok' : '') + '" id="ctrl-bridge-badge">' + (bridgeStatus.mode === 'main' ? '主世界已接管' : '兼容回退') + ' · ' + bridgeStatus.watchers + ' 监听</span>',
+              '    <span class="badge ' + (bridgeLabelText().ok ? 'ok' : '') + '" id="ctrl-bridge-badge">' + bridgeLabelText().text + '</span>',
               '  </div>',
               '  <div class="mono" id="ctrl-coords">' + (eff.active ? (Number(eff.latitude).toFixed(6) + ', ' + Number(eff.longitude).toFixed(6) + ' · ' + Number(eff.speed).toFixed(1) + ' m/s') : '当前未激活定位输出，请在「路线」导入或选点') + '</div>',
               '  <input type="range" id="ctrl-seek" min="0" max="1000" value="' + Math.round(snap.progress * 1000) + '" ' + (snap.totalDistanceMeters > 0 ? '' : 'disabled') + ' />',
@@ -4459,8 +4394,9 @@
             var bridgeEl = shadow.getElementById('ctrl-bridge-badge');
             if (bridgeEl) {
               dispatchBridge('ping', {});
-              bridgeEl.textContent = (bridgeStatus.mode === 'main' ? '主世界已接管' : '兼容回退') + ' · ' + bridgeStatus.watchers + ' 监听';
-              bridgeEl.className = 'badge ' + (bridgeStatus.mode === 'main' ? 'ok' : '');
+              var bl = bridgeLabelText();
+              bridgeEl.textContent = bl.text;
+              bridgeEl.className = 'badge ' + (bl.ok ? 'ok' : '');
             }
           }
         };

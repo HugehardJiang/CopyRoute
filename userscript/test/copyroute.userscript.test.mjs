@@ -12,7 +12,7 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.6'));
+  assert.ok(scriptSrc.includes('// @version      1.2.7'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @inject-into  page'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
@@ -325,22 +325,22 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
   };
   const timers = [];
   const proto = {
-    getCurrentPosition() {},
+    get floorLevel() { throw new TypeError('Illegal invocation'); },
+    getCurrentPosition(ok) { ok({ coords: { latitude: 41.7623, longitude: 123.4126, accuracy: 10 }, timestamp: 1 }); },
     watchPosition() { return 99; },
     clearWatch() {}
   };
   const geoInstance = Object.create(proto);
+  const origOpen = function open() {};
+  function nativeFetch(url) { return Promise.resolve({ ok: true, url }); }
   const fakeWin = {
     document: doc,
     location: { href: 'https://webvpn.neu.edu.cn/bdlp_h5_fitness_test/run' },
     navigator: { geolocation: geoInstance, permissions: { query: async () => ({ state: 'prompt' }) } },
+    GeolocationCoordinates: { prototype: proto },
+    XMLHttpRequest: { prototype: { open: origOpen } },
     JSON: { parse: JSON.parse },
-    fetch(url) {
-      if (this !== fakeWin) {
-        throw new TypeError('Can only call Window.fetch on instances of Window');
-      }
-      return Promise.resolve({ ok: true, url });
-    },
+    fetch: nativeFetch,
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: () => {},
     setInterval: () => 1,
@@ -358,18 +358,27 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
   assert.ok(geoInstance.watchPosition.toString().includes('[native code]'));
   assert.ok(proto.watchPosition.toString().includes('[native code]'));
 
-  // Bare detached fetch(url) in strict mode (like AMap JS SDK 2.0 on Safari WebKit) must keep Window receiver
-  const bareFetch = fakeWin.fetch;
-  const fetchRes = bareFetch('https://vdata.amap.com/tile');
-  assert.ok(fetchRes && typeof fetchRes.then === 'function');
+  // XHR.open and window.fetch must remain completely untouched for AMap & WebVPN compatibility
+  assert.equal(fakeWin.XMLHttpRequest.prototype.open, origOpen);
+  assert.equal(fakeWin.fetch, nativeFetch);
+
+  // When no active route is pushed yet, getCurrentPosition passes through to native GPS
+  let passiveFix = null;
+  geoInstance.getCurrentPosition((p) => { passiveFix = p; });
+  assert.equal(passiveFix.coords.latitude, 41.7623);
 
   const fixes = [];
-  geoInstance.watchPosition((pos) => fixes.push(pos.coords));
+  geoInstance.watchPosition((pos) => fixes.push(pos));
   doc.dispatchEvent(new fakeWin.CustomEvent('test_ch:push_loc', {
     detail: JSON.stringify({ active: true, spoofEnabled: true, useRealLocation: false, latitude: 41.7632, longitude: 123.4083, speed: 2.8 })
   }));
   assert.equal(fixes.length, 1);
-  assert.equal(fixes[0].latitude, 41.7632);
+  // Plain object copy must never trigger WebKit prototype getter Illegal invocation
+  const cloned = Object.assign({}, fixes[0].coords);
+  assert.equal(cloned.latitude, 41.7632);
+  assert.ok(acks[acks.length - 1].deliverCount >= 0);
+  doc.dispatchEvent(new fakeWin.CustomEvent('test_ch:ping'));
+  assert.equal(acks[acks.length - 1].deliverCount, 1);
 
   // Verify NEU RunFilter JSON.parse inside isolated serialized core
   const parsed = fakeWin.JSON.parse(JSON.stringify({ point_list: [{ vena_point_id: 9 }, { vena_point_id: 10 }, { vena_point_id: 11 }] }));
