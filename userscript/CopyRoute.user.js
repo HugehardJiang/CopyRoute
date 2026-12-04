@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CopyRoute
 // @namespace    https://github.com/HugehardJiang/CopyRoute
-// @version      1.2.5
+// @version      1.2.6
 // @description  原生路线回放、坐标转换、双向等速真实位置切回与 NEU 打卡点位过滤（适配 iOS/macOS Safari Userscripts / Stay / Tampermonkey）
 // @author       HugehardJiang
 // @match        *://*/*
@@ -1568,7 +1568,7 @@
     function installHooks() {
       if (origJsonParse && !origJsonParse.__copyRouteRfHooked) {
         var hookedJsonParse = maskFn(function parse(text, reviver) {
-          var res = origJsonParse.apply(this, arguments);
+          var res = origJsonParse.apply(root.JSON, arguments);
           if (!reviver && isActiveUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
             patchObj(res, rfLastUrl || 'JSON.parse');
           }
@@ -1612,7 +1612,7 @@
                 rfLastUrl = String(reqUrl || '').split('?')[0];
               } catch (e) {}
             }
-            return origFetch.apply(this, arguments);
+            return origFetch.apply(root, arguments);
           }, 'fetch');
           wrappedFetch.__copyRouteRfHooked = true;
           Object.defineProperty(root, 'fetch', {
@@ -3118,7 +3118,7 @@
 
     if (origJsonParse && !origJsonParse.__copyRouteRfHooked) {
       var hookedParse = maskNative(function parse(text, reviver) {
-        var res = origJsonParse.apply(this, arguments);
+        var res = origJsonParse.apply(win.JSON, arguments);
         if (!reviver && isNeuUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
           rfPatch(res, rfLastUrl || 'JSON.parse');
         }
@@ -3150,7 +3150,7 @@
               rfLastUrl = String(u || '').split('?')[0];
             } catch (e) {}
           }
-          return origFetch.apply(this, arguments);
+          return origFetch.apply(win, arguments);
         }, 'fetch');
         wrappedFetch.__copyRouteRfHooked = true;
         Object.defineProperty(win, 'fetch', { value: wrappedFetch, writable: true, configurable: true });

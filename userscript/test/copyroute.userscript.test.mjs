@@ -12,7 +12,7 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.5'));
+  assert.ok(scriptSrc.includes('// @version      1.2.6'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @inject-into  page'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
@@ -335,6 +335,12 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
     location: { href: 'https://webvpn.neu.edu.cn/bdlp_h5_fitness_test/run' },
     navigator: { geolocation: geoInstance, permissions: { query: async () => ({ state: 'prompt' }) } },
     JSON: { parse: JSON.parse },
+    fetch(url) {
+      if (this !== fakeWin) {
+        throw new TypeError('Can only call Window.fetch on instances of Window');
+      }
+      return Promise.resolve({ ok: true, url });
+    },
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: () => {},
     setInterval: () => 1,
@@ -351,6 +357,11 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
   assert.ok(acks.length >= 1 && acks[0].ok === true);
   assert.ok(geoInstance.watchPosition.toString().includes('[native code]'));
   assert.ok(proto.watchPosition.toString().includes('[native code]'));
+
+  // Bare detached fetch(url) in strict mode (like AMap JS SDK 2.0 on Safari WebKit) must keep Window receiver
+  const bareFetch = fakeWin.fetch;
+  const fetchRes = bareFetch('https://vdata.amap.com/tile');
+  assert.ok(fetchRes && typeof fetchRes.then === 'function');
 
   const fixes = [];
   geoInstance.watchPosition((pos) => fixes.push(pos.coords));
