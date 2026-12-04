@@ -12,7 +12,7 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.2'));
+  assert.ok(scriptSrc.includes('// @version      1.2.3'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
   assert.ok(scriptSrc.includes('// @grant        GM_setValue'));
@@ -175,16 +175,43 @@ test('RealLocationPassthrough bidirectional equal-speed pursuit and auto-resume'
   }
   assert.equal(pt.getState().phase, 'REAL_LIVE');
 
-  // Move real fix and switch back to simulated
+  // Move real fix and switch back with autoPlayOnArrival=true
   pt.updateRealFix(41.76545, 123.4140, 6, 40, 1.5, 0); // ~50m away
-  pt.returnToSimulated();
+  pt.returnToSimulated(true);
   assert.equal(pt.getState().phase, 'RETURNING_TO_SIM');
+  assert.equal(pt.getState().willResumeOnArrival, true);
   for (let i = 0; i < 8; i++) {
     now += 1000;
     pt.tick(now);
   }
   assert.equal(pt.getState().phase, 'INACTIVE');
   assert.equal(eng.getSnapshot().status, 'PLAYING');
+
+  // Even if paused before entering real location, returnToSimulated(true) auto-resumes on arrival
+  eng.pause();
+  pt.updateRealFix(41.76527, 123.4140, 6, 40, 1.5, 0);
+  pt.enableRealLocation();
+  for (let i = 0; i < 6; i++) {
+    now += 1000;
+    pt.tick(now);
+  }
+  assert.equal(pt.getState().phase, 'REAL_LIVE');
+  pt.returnToSimulated(false);
+  assert.equal(pt.getState().willResumeOnArrival, false);
+  pt.setResumeOnArrival(true);
+  assert.equal(pt.getState().willResumeOnArrival, true);
+  for (let i = 0; i < 6; i++) {
+    now += 1000;
+    pt.tick(now);
+  }
+  assert.equal(pt.getState().phase, 'INACTIVE');
+  assert.equal(eng.getSnapshot().status, 'PLAYING');
+
+  // disable() immediately exits real-location mode
+  pt.enableRealLocation();
+  assert.equal(pt.getState().isUsingRealLocation, true);
+  pt.disable();
+  assert.equal(pt.getState().phase, 'INACTIVE');
 });
 
 test('NeuRunFilterEngine URL gate, JSON.parse hook, minKeepPerZone=2 guard, and Vuex hooks', () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CopyRoute
 // @namespace    https://github.com/HugehardJiang/CopyRoute
-// @version      1.2.2
+// @version      1.2.3
 // @description  原生路线回放、坐标转换、双向等速真实位置切回与 NEU 打卡点位过滤（适配 iOS Safari Userscripts / Stay / Tampermonkey）
 // @author       HugehardJiang
 // @match        *://*/*
@@ -1103,18 +1103,19 @@
       function enableRealLocation() {
         var snap = playbackEngine.getSnapshot();
         var sim = getFallbackSimWgs();
+        var startLoc = (phase === 'RETURNING_TO_SIM' && curWgs) ? curWgs : sim;
         if (snap.status === 'PLAYING') {
           resumeSimOnReturn = true;
           playbackEngine.pause();
         }
-        if (sim) {
+        if (startLoc) {
           curWgs = {
-            lat: sim.lat,
-            lon: sim.lon,
-            altitude: sim.altitude || 42.0,
+            lat: startLoc.lat,
+            lon: startLoc.lon,
+            altitude: startLoc.altitude || 42.0,
             accuracy: 5.0,
             speedMps: Number(playbackEngine.getConfig().fixedSpeedMps || 2.8),
-            bearingDeg: sim.bearingDeg || 0.0
+            bearingDeg: startLoc.bearingDeg || 0.0
           };
           phase = 'TRANSITING_TO_REAL';
         } else if (realTargetWgs) {
@@ -1127,8 +1128,17 @@
         lastStepMs = Date.now();
       }
 
-      function returnToSimulated() {
-        if (phase === 'INACTIVE') return;
+      function returnToSimulated(autoPlayOnArrival) {
+        if (typeof autoPlayOnArrival === 'boolean') {
+          resumeSimOnReturn = autoPlayOnArrival;
+        }
+        if (phase === 'INACTIVE') {
+          if (autoPlayOnArrival === true) {
+            resumeSimOnReturn = false;
+            playbackEngine.play();
+          }
+          return;
+        }
         var sim = getFallbackSimWgs();
         if (!sim || !curWgs) {
           phase = 'INACTIVE';
@@ -1142,11 +1152,22 @@
         lastStepMs = Date.now();
       }
 
+      function setResumeOnArrival(flag) {
+        resumeSimOnReturn = !!flag;
+      }
+
+      function disable() {
+        phase = 'INACTIVE';
+        resumeSimOnReturn = false;
+        curWgs = null;
+        lastStepMs = 0;
+      }
+
       function toggle() {
         if (phase === 'INACTIVE' || phase === 'RETURNING_TO_SIM') {
           enableRealLocation();
         } else {
-          returnToSimulated();
+          returnToSimulated(false);
         }
       }
 
@@ -1211,6 +1232,8 @@
       return {
         enableRealLocation: enableRealLocation,
         returnToSimulated: returnToSimulated,
+        setResumeOnArrival: setResumeOnArrival,
+        disable: disable,
         toggle: toggle,
         updateRealFix: updateRealFix,
         tick: tick,
@@ -2464,11 +2487,17 @@
     };
 
     var tickMs = 500;
+    var prevPtPhase = 'INACTIVE';
     PAGE_WIN.setInterval(function () {
       var eff = computeEffectiveLocation();
+      var ptNow = passthrough.getState();
+      if (prevPtPhase !== 'INACTIVE' && ptNow.phase === 'INACTIVE') {
+        geoShim.stopNativeWatchForPassthrough();
+      }
+      prevPtPhase = ptNow.phase;
       geoShim.pushLocationState(eff);
       if (typeof uiHooks.onTick === 'function') {
-        try { uiHooks.onTick(eff, playback.getSnapshot(), passthrough.getState(), runFilter.getTelemetry()); } catch (e) {}
+        try { uiHooks.onTick(eff, playback.getSnapshot(), ptNow, runFilter.getTelemetry()); } catch (e) {}
       }
     }, tickMs);
 
@@ -2728,6 +2757,43 @@
           realBtn: null
         };
 
+        function handlePlayPauseAction() {
+          var ps = passthrough.getState();
+          if (ps.isUsingRealLocation) {
+            passthrough.returnToSimulated(true);
+            geoShim.stopNativeWatchForPassthrough();
+            showToast('正在按配置速度回归模拟路线，到达后自动继续');
+            return;
+          }
+          if (ps.isReturningToSim) {
+            passthrough.setResumeOnArrival(true);
+            showToast('已设为回归模拟路线后自动继续');
+            return;
+          }
+          if (!playback.getRoute()) {
+            setExpanded(true);
+            activeTab = 'routes';
+            renderSheetBody();
+            showToast('请先选择或导入路线');
+            return;
+          }
+          playback.togglePlayPause();
+        }
+
+        function handleRealToggleAction() {
+          passthrough.toggle();
+          var ps = passthrough.getState();
+          if (ps.isUsingRealLocation) {
+            geoShim.startNativeWatchForPassthrough();
+            showToast('正以配置速度切向真实位置');
+          } else if (ps.isReturningToSim) {
+            geoShim.stopNativeWatchForPassthrough();
+            showToast('正在等速返回模拟路线');
+          } else {
+            geoShim.stopNativeWatchForPassthrough();
+          }
+        }
+
         function ensurePillDom(mode) {
           if (pillRefs.mode === mode) return;
           pillRefs.mode = mode;
@@ -2767,22 +2833,8 @@
             setExpanded(true);
           });
           shadow.getElementById('pill-expand').addEventListener('click', function () { setExpanded(true); });
-          pillRefs.playBtn.addEventListener('click', function () {
-            if (!playback.getRoute()) { setExpanded(true); activeTab = 'routes'; renderSheetBody(); showToast('请先选择或导入路线'); return; }
-            playback.togglePlayPause();
-          });
-          pillRefs.realBtn.addEventListener('click', function () {
-            passthrough.toggle();
-            var ps = passthrough.getState();
-            if (ps.isUsingRealLocation) {
-              geoShim.startNativeWatchForPassthrough();
-              showToast('正以配置速度切向真实位置');
-            } else if (ps.isReturningToSim) {
-              showToast('正在等速返回模拟路线');
-            } else {
-              geoShim.stopNativeWatchForPassthrough();
-            }
-          });
+          pillRefs.playBtn.addEventListener('click', handlePlayPauseAction);
+          pillRefs.realBtn.addEventListener('click', handleRealToggleAction);
         }
 
         function renderPill(eff, snap, ptState) {
@@ -2853,14 +2905,22 @@
             ];
             sheetBody.innerHTML = [
               ptState.isUsingRealLocation
-                ? '<div class="alert">当前处于真实位置通道。点击下方「返回模拟位置」后，将保持当前速度平滑追回原轨迹并自动继续。</div>'
-                : '',
+                ? '<div class="alert">当前处于真实位置通道。点击「继续并回归模拟」或「返回模拟位置」后，将保持当前速度平滑追回原轨迹。</div>'
+                : (ptState.isReturningToSim
+                  ? '<div class="warn-box">正在按配置速度回归模拟路线（剩余约 ' + Math.round(ptState.remainingTransitMeters) + ' m）' + (ptState.willResumeOnArrival ? '，到达后将自动继续回放。' : '，到达后保持驻留。') + '</div>'
+                  : ''),
               '<div class="card">',
               '  <div class="card-hd"><span class="card-ttl">' + escHtml(snap.routeName || (snap.hasStaticPin ? '静态钉点定位' : '尚未加载路线')) + '</span><span class="badge ok">' + escHtml(cfg.coordSystem) + '</span></div>',
               '  <div class="mono" id="ctrl-coords">' + (eff.active ? (Number(eff.latitude).toFixed(6) + ', ' + Number(eff.longitude).toFixed(6) + ' · ' + Number(eff.speed).toFixed(1) + ' m/s') : '当前未激活定位输出，请在「路线」导入或选点') + '</div>',
               '  <input type="range" id="ctrl-seek" min="0" max="1000" value="' + Math.round(snap.progress * 1000) + '" ' + (snap.totalDistanceMeters > 0 ? '' : 'disabled') + ' />',
               '  <div class="btn-row">',
-              '    <button class="btn pri" id="ctrl-play">' + (snap.status === 'PLAYING' ? ICONS.pause + '<span>暂停回放</span>' : ICONS.play + '<span>开始回放</span>') + '</button>',
+              '    <button class="btn pri" id="ctrl-play">' + (
+                ptState.isUsingRealLocation
+                  ? (ICONS.play + '<span>继续并回归模拟</span>')
+                  : (ptState.isReturningToSim
+                    ? (ICONS.play + '<span>' + (ptState.willResumeOnArrival ? '正在回归并继续' : '回归后自动继续') + '</span>')
+                    : (snap.status === 'PLAYING' ? (ICONS.pause + '<span>暂停回放</span>') : (ICONS.play + '<span>开始回放</span>')))
+              ) + '</button>',
               '    <button class="btn" id="ctrl-stop">' + ICONS.stop + '<span>重置</span></button>',
               '    <button class="btn ' + (ptState.isUsingRealLocation ? 'danger' : 'tonal') + '" id="ctrl-real">' + (ptState.isUsingRealLocation ? ICONS.returnSim + '<span>返回模拟位置</span>' : ICONS.crosshair + '<span>切回真实位置</span>') + '</button>',
               '    <button class="btn out sm" id="ctrl-min">' + ICONS.minimize + '<span>收起为圆点</span></button>',
@@ -2895,15 +2955,17 @@
             ].join('');
 
             shadow.getElementById('ctrl-play').onclick = function () {
-              if (!playback.getRoute()) { activeTab = 'routes'; renderSheetBody(); showToast('请先选择或导入路线'); return; }
-              playback.togglePlayPause();
+              handlePlayPauseAction();
               renderSheetBody();
             };
-            shadow.getElementById('ctrl-stop').onclick = function () { playback.stop(); renderSheetBody(); };
+            shadow.getElementById('ctrl-stop').onclick = function () {
+              passthrough.disable();
+              geoShim.stopNativeWatchForPassthrough();
+              playback.stop();
+              renderSheetBody();
+            };
             shadow.getElementById('ctrl-real').onclick = function () {
-              passthrough.toggle();
-              if (passthrough.getState().isUsingRealLocation) geoShim.startNativeWatchForPassthrough();
-              else geoShim.stopNativeWatchForPassthrough();
+              handleRealToggleAction();
               renderSheetBody();
             };
             shadow.getElementById('ctrl-min').onclick = function () {
@@ -2999,6 +3061,8 @@
               var found = store.get().routes.find(function (r) { return r.summary.id === id; });
               if (!found) return;
               if (act === 'use') {
+                passthrough.disable();
+                geoShim.stopNativeWatchForPassthrough();
                 store.update(function (d) { d.activeRouteId = id; d.staticPin = null; return d; });
                 playback.loadRoute(found, false);
                 showToast('已加载路线：' + found.summary.name);
@@ -3024,6 +3088,8 @@
               var rawVal = shadow.getElementById('rt-text').value;
               try {
                 var parsed = RouteSerializer.parseRouteText(rawVal, nameVal || '导入路线');
+                passthrough.disable();
+                geoShim.stopNativeWatchForPassthrough();
                 store.update(function (d) {
                   d.routes.unshift(parsed.detail);
                   d.activeRouteId = parsed.detail.summary.id;
@@ -3071,6 +3137,8 @@
                 d.staticPin = { lat: lat, lon: lon, coordSystem: cfg.coordSystem };
                 return d;
               });
+              passthrough.disable();
+              geoShim.stopNativeWatchForPassthrough();
               playback.setStaticPin(lat, lon, cfg.coordSystem);
               showToast('已应用静态钉点');
               renderSheetBody();
