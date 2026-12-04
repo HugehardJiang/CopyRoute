@@ -12,10 +12,12 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.3'));
+  assert.ok(scriptSrc.includes('// @version      1.2.4'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
   assert.ok(scriptSrc.includes('// @grant        GM_setValue'));
+  assert.ok(scriptSrc.includes('// @grant        GM.getValue'));
+  assert.ok(scriptSrc.includes('// @grant        GM.setValue'));
   assert.ok(scriptSrc.includes('// @grant        unsafeWindow'));
   assert.ok(!scriptSrc.includes('@noframes'), 'Should not set @noframes so iframes receive geo/filter hooks');
   assert.ok(!scriptSrc.includes('！'), 'No fullwidth exclamation marks in UI strings');
@@ -23,6 +25,11 @@ test('Userscript metadata and hygiene checks', () => {
   assert.match(scriptSrc, /\.backdrop\{[^}]*pointer-events:none;visibility:hidden/);
   assert.match(scriptSrc, /\.backdrop\.open\{[^}]*pointer-events:auto;visibility:visible/);
   assert.match(scriptSrc, /\.sheet\{[^}]*pointer-events:none;visibility:hidden/);
+  // Performance & iOS Safari polish checks
+  assert.ok(!/\.backdrop\.open\{[^}]*backdrop-filter:blur/.test(scriptSrc));
+  assert.ok(scriptSrc.includes('max-height:82dvh'));
+  assert.ok(scriptSrc.includes('@media(pointer:coarse){.inp,textarea.inp{font-size:16px}}'));
+  assert.ok(scriptSrc.includes('translate3d('));
   // Crisp inline SVG icons instead of broken Unicode/text glyphs
   assert.ok(scriptSrc.includes('<svg viewBox="0 0 24 24"'));
   assert.ok(!scriptSrc.includes("? '归' : '真'"));
