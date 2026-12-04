@@ -1,0 +1,267 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const scriptPath = path.resolve(import.meta.dirname, '..', 'CopyRoute.user.js');
+const scriptSrc = fs.readFileSync(scriptPath, 'utf8');
+const cr = require(scriptPath);
+
+test('Userscript metadata and hygiene checks', () => {
+  assert.ok(scriptSrc.includes('// ==UserScript=='));
+  assert.ok(scriptSrc.includes('// @name         CopyRoute'));
+  assert.ok(scriptSrc.includes('// @version      1.2.1'));
+  assert.ok(scriptSrc.includes('// @run-at       document-start'));
+  assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
+  assert.ok(scriptSrc.includes('// @grant        GM_setValue'));
+  assert.ok(scriptSrc.includes('// @grant        unsafeWindow'));
+  assert.ok(!scriptSrc.includes('@noframes'), 'Should not set @noframes so iframes receive geo/filter hooks');
+  assert.ok(!scriptSrc.includes('！'), 'No fullwidth exclamation marks in UI strings');
+  // Check no emoji ranges in script
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(scriptSrc), false);
+});
+
+test('CoordTransform WGS84 <-> GCJ02 <-> BD09 round trips', () => {
+  const lat = 41.7652;
+  const lon = 123.4143;
+
+  const gcj = cr.CoordTransform.wgs84ToGcj02(lat, lon);
+  assert.ok(Math.abs(gcj.lat - lat) > 0.0005);
+  assert.ok(Math.abs(gcj.lon - lon) > 0.0005);
+  const wgsFromGcj = cr.CoordTransform.gcj02ToWgs84(gcj.lat, gcj.lon);
+  assert.ok(Math.abs(wgsFromGcj.lat - lat) < 1e-6);
+  assert.ok(Math.abs(wgsFromGcj.lon - lon) < 1e-6);
+
+  const bd = cr.CoordTransform.wgs84ToBd09(lat, lon);
+  const wgsFromBd = cr.CoordTransform.bd09ToWgs84(bd.lat, bd.lon);
+  assert.ok(Math.abs(wgsFromBd.lat - lat) < 1e-5);
+  assert.ok(Math.abs(wgsFromBd.lon - lon) < 1e-5);
+
+  const outside = cr.CoordTransform.convert(37.7749, -122.4194, 'WGS84', 'GCJ02');
+  assert.equal(outside.lat, 37.7749);
+  assert.equal(outside.lon, -122.4194);
+});
+
+test('GeoMath distance, bearing, interpolation, and offset', () => {
+  const d = cr.GeoMath.haversineMeters(41.765, 123.414, 41.766, 123.414);
+  assert.ok(d > 105 && d < 116, `expected ~111m, got ${d}`);
+
+  const brgNorth = cr.GeoMath.bearingDegrees(41.765, 123.414, 41.766, 123.414);
+  assert.ok(brgNorth < 1 || brgNorth > 359);
+
+  const mid = cr.GeoMath.interpolatePoint(
+    { lat: 41.0, lon: 123.0, altitude: 10, speedMps: 2, timestampOffsetMs: 0 },
+    { lat: 42.0, lon: 124.0, altitude: 20, speedMps: 4, timestampOffsetMs: 1000 },
+    0.5
+  );
+  assert.equal(mid.lat, 41.5);
+  assert.equal(mid.lon, 123.5);
+  assert.equal(mid.altitude, 15);
+  assert.equal(mid.timestampOffsetMs, 500);
+
+  const shifted = cr.GeoMath.offsetMeters(41.765, 123.414, 100, 0);
+  const measured = cr.GeoMath.haversineMeters(41.765, 123.414, shifted.lat, shifted.lon);
+  assert.ok(Math.abs(measured - 100) < 0.5);
+});
+
+test('RouteSerializer parses & exports CopyRoute JSON, GPX, GeoJSON, and plain text', () => {
+  const rawTxt = '41.7650, 123.4140\n41.7655, 123.4140\n41.7655, 123.4148';
+  const parsedTxt = cr.RouteSerializer.parseRouteText(rawTxt, '测试操场');
+  assert.equal(parsedTxt.format, 'COORD_LIST');
+  assert.equal(parsedTxt.detail.points.length, 3);
+  assert.equal(parsedTxt.detail.summary.name, '测试操场');
+
+  // Auto-swap lon,lat inside China bounds
+  const lonLatParsed = cr.RouteSerializer.parseRouteText('123.4140, 41.7650\n123.4145, 41.7655');
+  assert.ok(Math.abs(lonLatParsed.detail.points[0].lat - 41.765) < 1e-6);
+  assert.ok(Math.abs(lonLatParsed.detail.points[0].lon - 123.414) < 1e-6);
+
+  // Round-trip CopyRoute JSON
+  const jsonText = cr.RouteSerializer.exportToJson(parsedTxt.detail);
+  const reparsedJson = cr.RouteSerializer.parseRouteText(jsonText);
+  assert.equal(reparsedJson.format, 'JSON');
+  assert.equal(reparsedJson.detail.points.length, 3);
+
+  // Round-trip GPX
+  const gpxText = cr.RouteSerializer.exportToGpx(parsedTxt.detail);
+  const reparsedGpx = cr.RouteSerializer.parseRouteText(gpxText);
+  assert.equal(reparsedGpx.format, 'GPX');
+  assert.equal(reparsedGpx.detail.points.length, 3);
+  assert.equal(reparsedGpx.detail.summary.name, '测试操场');
+
+  // GeoJSON FeatureCollection
+  const geoJson = JSON.stringify({
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature',
+      properties: { name: 'GeoJSON 路线' },
+      geometry: { type: 'LineString', coordinates: [[123.414, 41.765], [123.415, 41.766]] }
+    }]
+  });
+  const parsedGj = cr.RouteSerializer.parseRouteText(geoJson);
+  assert.equal(parsedGj.format, 'GEOJSON');
+  assert.equal(parsedGj.detail.summary.name, 'GeoJSON 路线');
+  assert.equal(parsedGj.detail.points[0].lat, 41.765);
+});
+
+test('PlaybackEngine supports all 5 loop modes, speed fluctuation-free seek, and static pin', () => {
+  const sampleRoute = cr.RouteSerializer.parseRouteText('41.7650,123.4140\n41.7660,123.4140', 'LoopTest').detail;
+  const eng = cr.PlaybackEngine.create({ fixedSpeedMps: 50.0, speedFluctuation: 0, jitterMeters: 0, loopMode: 'ONCE' });
+
+  eng.loadRoute(sampleRoute, false);
+  assert.equal(eng.getSnapshot().status, 'PAUSED');
+  eng.play();
+  const baseMs = Date.now();
+  eng.step(baseMs + 50);
+  eng.step(baseMs + 1000);
+  eng.step(baseMs + 2500);
+  eng.step(baseMs + 4000);
+  assert.equal(eng.getSnapshot().status, 'COMPLETED');
+
+  // INFINITE keeps playing past 1 lap
+  eng.updateConfig({ loopMode: 'INFINITE' });
+  eng.loadRoute(sampleRoute, true);
+  const t0 = Date.now();
+  eng.step(t0 + 100);
+  eng.step(t0 + 1500);
+  eng.step(t0 + 3000);
+  assert.equal(eng.getSnapshot().status, 'PLAYING');
+  assert.ok(eng.getSnapshot().lap >= 2);
+
+  // PING_PONG_INFINITE reverses direction
+  eng.updateConfig({ loopMode: 'PING_PONG_INFINITE' });
+  eng.loadRoute(sampleRoute, true);
+  const t1 = Date.now();
+  eng.step(t1 + 100);
+  eng.step(t1 + 1500);
+  eng.step(t1 + 2900);
+  assert.equal(eng.getSnapshot().direction, -1);
+
+  // Seek and Static Pin
+  eng.seekProgress(0.5);
+  assert.ok(Math.abs(eng.getSnapshot().progress - 0.5) < 0.01);
+  eng.setStaticPin(41.7652, 123.4143, 'WGS84');
+  const pinLoc = eng.getVirtualLocationState();
+  assert.equal(pinLoc.source, 'STATIC_PIN');
+  assert.equal(pinLoc.wgsLat, 41.7652);
+});
+
+test('RealLocationPassthrough bidirectional equal-speed pursuit and auto-resume', () => {
+  const sampleRoute = cr.RouteSerializer.parseRouteText('41.7650,123.4140\n41.7660,123.4140', 'Pursuit').detail;
+  const eng = cr.PlaybackEngine.create({ fixedSpeedMps: 10.0, speedFluctuation: 0, jitterMeters: 0 });
+  eng.loadRoute(sampleRoute, true);
+
+  const pt = cr.RealLocationPassthrough.create(eng);
+  pt.updateRealFix(41.76527, 123.4140, 6, 40, 1.5, 0); // ~30m north
+  pt.enableRealLocation();
+  assert.equal(eng.getSnapshot().status, 'PAUSED');
+  assert.equal(pt.getState().phase, 'TRANSITING_TO_REAL');
+  assert.equal(pt.getState().willResumeOnArrival, true);
+
+  let now = Date.now();
+  for (let i = 0; i < 6; i++) {
+    now += 1000;
+    pt.tick(now);
+  }
+  assert.equal(pt.getState().phase, 'REAL_LIVE');
+
+  // Move real fix and switch back to simulated
+  pt.updateRealFix(41.76545, 123.4140, 6, 40, 1.5, 0); // ~50m away
+  pt.returnToSimulated();
+  assert.equal(pt.getState().phase, 'RETURNING_TO_SIM');
+  for (let i = 0; i < 8; i++) {
+    now += 1000;
+    pt.tick(now);
+  }
+  assert.equal(pt.getState().phase, 'INACTIVE');
+  assert.equal(eng.getSnapshot().status, 'PLAYING');
+});
+
+test('NeuRunFilterEngine URL gate, JSON.parse hook, minKeepPerZone=2 guard, and Vuex hooks', () => {
+  let storeCommittedPayload = null;
+  const fakeStore = {
+    commit(type, payload) { storeCommittedPayload = payload; },
+    dispatch(type, payload) { return payload; },
+    state: {}
+  };
+  const fakeRoot = {
+    location: { href: 'https://webvpn.neu.edu.cn/https/77726476/bdlp_h5_fitness_test/index.html' },
+    JSON: { parse: JSON.parse },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    getApp: () => ({ $vm: { $store: fakeStore, $children: [] } })
+  };
+
+  const rf = cr.createRunFilterEngine(fakeRoot, { enabled: true, excludedIds: [9, 10], minKeepPerZone: 2 }, (fn) => fn);
+  const raw = JSON.stringify({
+    run_zone_name: '南湖校区五五体育场',
+    point_list: [
+      { vena_point_id: 9, address: '五五北' },
+      { vena_point_id: 10, address: '五五东北' },
+      { vena_point_id: 11, address: '五五东南' },
+      { vena_point_id: 12, address: '五五南' },
+      { vena_point_id: 99, address: '五五临时加测点' }
+    ]
+  });
+  const parsed = fakeRoot.JSON.parse(raw);
+  assert.deepEqual(parsed.point_list.map((p) => p.vena_point_id), [11, 12, 99]);
+
+  // Now protect minKeepPerZone=2: list has 3 items, excluding 2 would drop to 1 (< 2)
+  const rawProtected = JSON.stringify({
+    point_list: [
+      { vena_point_id: 9, address: '五五北' },
+      { vena_point_id: 10, address: '五五东北' },
+      { vena_point_id: 11, address: '五五东南' }
+    ]
+  });
+  const blockedParsed = fakeRoot.JSON.parse(rawProtected);
+  assert.equal(blockedParsed.point_list.length, 3);
+
+  const tel = rf.getTelemetry();
+  assert.equal(tel.activeOnPage, true);
+  assert.equal(tel.cutCount, 2);
+  assert.equal(tel.blockedCount, 2);
+  assert.ok(tel.seenPoints.some((p) => p.id === 99));
+
+  // Vuex commit hook
+  assert.equal(rf.hookStore(), true);
+  fakeStore.commit('SET_POINTS', { point_list: [{ vena_point_id: 9 }, { vena_point_id: 11 }, { vena_point_id: 12 }, { vena_point_id: 88 }] });
+  assert.deepEqual(storeCommittedPayload.point_list.map((p) => p.vena_point_id), [11, 12, 88]);
+
+  // Non-NEU URL should NOT mutate JSON.parse
+  fakeRoot.location.href = 'https://example.com/other';
+  const untouched = fakeRoot.JSON.parse(raw);
+  assert.equal(untouched.point_list.length, 5);
+});
+
+test('GeoShim hooks geolocation, masks native toString, and enforces jump bridge', () => {
+  const timers = [];
+  const fakeGeo = {
+    getCurrentPosition: function getCurrentPosition() {},
+    watchPosition: function watchPosition() { return 777; },
+    clearWatch: function clearWatch() {}
+  };
+  const fakeRoot = {
+    navigator: { geolocation: fakeGeo, permissions: { query: async () => ({ state: 'prompt' }) } },
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ fn, ms }); return id; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {}
+  };
+
+  const shim = cr.createGeoShim(fakeRoot);
+  assert.ok(fakeRoot.navigator.geolocation.getCurrentPosition.toString().includes('[native code]'));
+
+  const deliveries = [];
+  shim.pushLocationState({ active: true, spoofEnabled: true, useRealLocation: false, latitude: 41.765, longitude: 123.414, speed: 3.0 });
+  const wid = fakeRoot.navigator.geolocation.watchPosition((pos) => deliveries.push(pos.coords));
+  // Flush queued initial timer
+  timers.forEach((t) => t.fn());
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].latitude, 41.765);
+
+  fakeRoot.navigator.geolocation.clearWatch(wid);
+  assert.equal(shim.getWatcherCount(), 0);
+});

@@ -13,6 +13,18 @@
 - **原生打卡点位过滤**：参考 [BigRibosomal/NEU_RunFilter](https://github.com/BigRibosomal/NEU_RunFilter) 思路原生重构，以无头脚本钩子与原生管理面板结合的方式，支持按区域过滤抓拍点位、每区最少保留两点防呆保护与实时拦截计数。
 - **BUUGOO Material Design 3 视觉语言**：采用暖纸色调表面层级（`#FAF9F5` / `#F2F0E8` / `#EBE8DE` / `#DBE8D0`）、无边框渐隐顶栏、全胶囊控件、20dp 卡片与 28dp 抽屉弹窗，内置屏幕常亮保护与内置浏览器自检诊断页。
 
+## iOS Safari 油猴脚本版（免签名 / 适配 iPhone）
+
+若在 iPhone 上使用 Safari 浏览器访问网页（如智慧东大 / WebVPN），可直接使用单文件油猴脚本 [userscript/CopyRoute.user.js](userscript/CopyRoute.user.js)，免越狱、免 7 天自签续期：
+
+- **一键直链安装 / 更新**：[`CopyRoute.user.js`](https://raw.githubusercontent.com/HugehardJiang/CopyRoute/main/userscript/CopyRoute.user.js)
+- **功能同步**：完整移植定位回放引擎（五种循环、速度微波动、微扰动）、`WGS-84` / `GCJ-02` / `BD-09` 自动转换、双向等速切回真实位置、NEU 打卡点位过滤、GPX / JSON / GeoJSON / 纯文本路线导入导出（与安卓端互通）、`Screen Wake Lock` 前台亮屏保护以及隔离样式的 Shadow DOM BUUGOO M3 悬浮面板。
+- **iPhone 安装步骤**：
+  1. 在 App Store 安装免费扩展 **Userscripts**（或 **Stay** / **Tampermonkey**）。
+  2. 打开系统「设置 -> Safari 浏览器 -> 扩展」，启用对应扩展并授予网站访问权限。
+  3. 下载或导入上述 `CopyRoute.user.js` 后，在 Safari 打开目标网页即可看到右下角控制岛；可直接粘贴安卓端 CopyRoute 导出的路线文本或 GPX/JSON 文件开始回放。
+- **运行注意**：受限于 iOS Safari 后台策略，切到后台或锁屏会暂停脚本计时器，使用期间请保持 Safari 处于前台，并开启控制面板内的「Safari 前台保持亮屏（Wake Lock）」。
+
 ## 技术栈
 
 - **语言与框架**：Kotlin 2.x、Jetpack Compose（Material 3）、Coroutines / Flow
