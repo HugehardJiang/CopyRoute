@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CopyRoute
 // @namespace    https://github.com/HugehardJiang/CopyRoute
-// @version      1.2.1
+// @version      1.2.2
 // @description  原生路线回放、坐标转换、双向等速真实位置切回与 NEU 打卡点位过滤（适配 iOS Safari Userscripts / Stay / Tampermonkey）
 // @author       HugehardJiang
 // @match        *://*/*
@@ -2487,7 +2487,7 @@
 
         var host = document.createElement('div');
         host.id = 'copyroute-shadow-host';
-        host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
+        host.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483646;';
         rootEl.appendChild(host);
 
         var shadow = host.attachShadow({ mode: 'open' });
@@ -2507,12 +2507,13 @@
           '.pill-meta strong{font-size:12.5px;font-weight:600;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
           '.pill-meta small{font-size:10px;opacity:.75;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.15;white-space:nowrap}',
           '.cbtn{width:30px;height:30px;border:0;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;background:var(--surface-con);color:var(--ink);cursor:pointer;padding:0;flex-shrink:0}',
+          '.cbtn svg,.btn svg,.tab svg{width:15px;height:15px;display:block;flex-shrink:0;pointer-events:none}',
           '.cbtn.primary{background:var(--ink);color:var(--canvas)}',
           '.pill.is-real .cbtn{background:rgba(255,255,255,.22);color:#FAF9F5}',
-          '.backdrop{position:fixed;inset:0;background:rgba(20,20,19,.32);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);pointer-events:auto;opacity:0;transition:opacity .2s}',
-          '.backdrop.open{opacity:1}',
-          '.sheet{position:fixed;left:0;right:0;bottom:0;max-height:84vh;background:var(--canvas);border-radius:28px 28px 0 0;box-shadow:0 -12px 36px rgba(20,20,19,.18);display:flex;flex-direction:column;pointer-events:auto;padding-bottom:env(safe-area-inset-bottom,0px);transform:translateY(104%);transition:transform .28s cubic-bezier(.22,1,.36,1)}',
-          '.sheet.open{transform:translateY(0)}',
+          '.backdrop{position:fixed;inset:0;background:rgba(20,20,19,.32);pointer-events:none;visibility:hidden;opacity:0;transition:opacity .2s,visibility .2s}',
+          '.backdrop.open{pointer-events:auto;visibility:visible;opacity:1;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}',
+          '.sheet{position:fixed;left:0;right:0;bottom:0;max-height:84vh;background:var(--canvas);border-radius:28px 28px 0 0;box-shadow:0 -12px 36px rgba(20,20,19,.18);display:flex;flex-direction:column;pointer-events:none;visibility:hidden;padding-bottom:env(safe-area-inset-bottom,0px);transform:translateY(104%);transition:transform .28s cubic-bezier(.22,1,.36,1),visibility .28s}',
+          '.sheet.open{pointer-events:auto;visibility:visible;transform:translateY(0)}',
           '@media(min-width:640px){.sheet{max-width:460px;left:auto;right:18px;bottom:18px;max-height:80vh;border-radius:28px}}',
           '.handle{width:36px;height:4px;border-radius:999px;background:var(--surface-highest);margin:10px auto 4px;flex-shrink:0}',
           '.sheet-head{display:flex;align-items:center;justify-content:space-between;padding:6px 18px 10px}',
@@ -2569,6 +2570,20 @@
         var uiRoot = document.createElement('div');
         shadow.appendChild(uiRoot);
 
+        function svgIcon(paths) {
+          return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + paths + '</svg>';
+        }
+        var ICONS = {
+          play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10-6.5-10-6.5z"/></svg>',
+          pause: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>',
+          crosshair: svgIcon('<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="7"/>'),
+          returnSim: svgIcon('<path d="M9 14l-4-4 4-4"/><path d="M5 10h10a4 4 0 0 1 0 8h-3"/>'),
+          chevronUp: svgIcon('<path d="M6 15l6-6 6 6"/>'),
+          close: svgIcon('<path d="M6 6l12 12M18 6L6 18"/>'),
+          stop: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+          minimize: svgIcon('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/>')
+        };
+
         var isExpanded = false;
         var isMinimized = !!(store.get().hudPos && store.get().hudPos.minimized);
         var activeTab = 'control';
@@ -2580,7 +2595,7 @@
           '  <div class="handle" id="sheet-handle"></div>',
           '  <div class="sheet-head">',
           '    <div><div class="eyebrow">COPYROUTE · BUUGOO M3</div><div class="title">Safari 定位与路线台</div></div>',
-          '    <button class="cbtn" id="btn-close" title="收起">✕</button>',
+          '    <button class="cbtn" id="btn-close" title="收起">' + ICONS.close + '</button>',
           '  </div>',
           '  <div class="tabs" id="tabs">',
           '    <button class="tab active" data-tab="control">控制</button>',
@@ -2634,7 +2649,7 @@
           renderSheetBody();
         });
 
-        // Drag support for floating pill (touch + mouse)
+        // Drag support for floating pill (attach window listeners only during active drag)
         var lastDraggedAt = 0;
         (function setupDrag() {
           var dragState = null;
@@ -2649,11 +2664,26 @@
           function getPt(e) {
             return e.touches && e.touches[0] ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : { x: e.clientX, y: e.clientY };
           }
+          function detachDragListeners() {
+            window.removeEventListener('touchmove', onMove);
+            window.removeEventListener('touchend', onEnd);
+            window.removeEventListener('touchcancel', onEnd);
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onEnd);
+          }
           function onStart(e) {
             if (e.target.closest('button')) return;
             var pt = getPt(e);
             var rect = hudWrap.getBoundingClientRect();
             dragState = { sx: pt.x, sy: pt.y, ox: rect.left, oy: rect.top, moved: false };
+            if (e.type === 'touchstart') {
+              window.addEventListener('touchmove', onMove, { passive: false });
+              window.addEventListener('touchend', onEnd, { passive: true });
+              window.addEventListener('touchcancel', onEnd, { passive: true });
+            } else {
+              window.addEventListener('mousemove', onMove);
+              window.addEventListener('mouseup', onEnd);
+            }
           }
           function onMove(e) {
             if (!dragState) return;
@@ -2671,6 +2701,7 @@
             hudWrap.style.top = ny + 'px';
           }
           function onEnd() {
+            detachDragListeners();
             if (!dragState) return;
             if (dragState.moved) {
               lastDraggedAt = Date.now();
@@ -2683,54 +2714,64 @@
             dragState = null;
           }
           hudWrap.addEventListener('touchstart', onStart, { passive: true });
-          window.addEventListener('touchmove', onMove, { passive: false });
-          window.addEventListener('touchend', onEnd);
           hudWrap.addEventListener('mousedown', onStart);
-          window.addEventListener('mousemove', onMove);
-          window.addEventListener('mouseup', onEnd);
         })();
 
-        function renderPill(eff, snap, ptState) {
-          var cfg = playback.getConfig();
-          if (isMinimized) {
-            hudPill.className = 'pill is-mini' + (ptState.isUsingRealLocation ? ' is-real' : '');
-            hudPill.innerHTML = '<span class="dot ' + (ptState.isUsingRealLocation ? 'real' : (snap.status === 'PLAYING' ? 'on' : (eff.active ? 'pause' : ''))) + '"></span>';
+        var pillRefs = {
+          mode: 'none',
+          lastPlayIcon: null,
+          lastRealIcon: null,
+          dot: null,
+          main: null,
+          sub: null,
+          playBtn: null,
+          realBtn: null
+        };
+
+        function ensurePillDom(mode) {
+          if (pillRefs.mode === mode) return;
+          pillRefs.mode = mode;
+          pillRefs.lastPlayIcon = null;
+          pillRefs.lastRealIcon = null;
+          if (mode === 'mini') {
+            hudPill.innerHTML = '<span class="dot" id="pill-dot"></span>';
+            pillRefs.dot = shadow.getElementById('pill-dot');
+            pillRefs.main = null;
+            pillRefs.sub = null;
+            pillRefs.playBtn = null;
+            pillRefs.realBtn = null;
             hudPill.onclick = function () {
+              if (Date.now() - lastDraggedAt < 250) return;
               isMinimized = false;
               store.update(function (d) { d.hudPos.minimized = false; return d; });
-              renderPill(eff, snap, ptState);
+              renderPill(computeEffectiveLocation(), playback.getSnapshot(), passthrough.getState());
             };
             return;
           }
           hudPill.onclick = null;
-          hudPill.className = 'pill' + (ptState.isUsingRealLocation ? ' is-real' : '');
-          var dotCls = ptState.isUsingRealLocation ? 'real' : (snap.status === 'PLAYING' ? 'on' : (eff.active ? 'pause' : ''));
-          var mainText = ptState.isTransitioningToReal
-            ? ('去真实 ' + Math.round(ptState.remainingTransitMeters) + 'm')
-            : (ptState.isRealLive ? '真实位置'
-              : (ptState.isReturningToSim ? ('回模拟 ' + Math.round(ptState.remainingTransitMeters) + 'm')
-                : (snap.status === 'PLAYING' ? Number(eff.speed).toFixed(1) + ' m/s'
-                  : (eff.active ? (snap.hasStaticPin ? '静态钉点' : '已驻留') : '未加载路线'))));
-          var subText = eff.active ? (Number(eff.latitude).toFixed(4) + ',' + Number(eff.longitude).toFixed(4) + ' · ' + cfg.coordSystem) : '点开导入路线';
-
           hudPill.innerHTML = [
-            '<span class="dot ' + dotCls + '"></span>',
-            '<div class="pill-meta" id="pill-open"><strong>' + mainText + '</strong><small>' + subText + '</small></div>',
-            '<button class="cbtn primary" id="pill-play" title="播放/暂停">' + (snap.status === 'PLAYING' ? '❚❚' : '▶') + '</button>',
-            '<button class="cbtn" id="pill-real" title="切回真实位置">' + (ptState.isUsingRealLocation ? '归' : '真') + '</button>',
-            '<button class="cbtn" id="pill-expand" title="展开面板">⌃</button>'
+            '<span class="dot" id="pill-dot"></span>',
+            '<div class="pill-meta" id="pill-open"><strong id="pill-main"></strong><small id="pill-sub"></small></div>',
+            '<button class="cbtn primary" id="pill-play" title="播放/暂停"></button>',
+            '<button class="cbtn" id="pill-real" title="切回真实位置"></button>',
+            '<button class="cbtn" id="pill-expand" title="展开面板">' + ICONS.chevronUp + '</button>'
           ].join('');
+          pillRefs.dot = shadow.getElementById('pill-dot');
+          pillRefs.main = shadow.getElementById('pill-main');
+          pillRefs.sub = shadow.getElementById('pill-sub');
+          pillRefs.playBtn = shadow.getElementById('pill-play');
+          pillRefs.realBtn = shadow.getElementById('pill-real');
 
           shadow.getElementById('pill-open').addEventListener('click', function () {
             if (Date.now() - lastDraggedAt < 250) return;
             setExpanded(true);
           });
           shadow.getElementById('pill-expand').addEventListener('click', function () { setExpanded(true); });
-          shadow.getElementById('pill-play').addEventListener('click', function () {
+          pillRefs.playBtn.addEventListener('click', function () {
             if (!playback.getRoute()) { setExpanded(true); activeTab = 'routes'; renderSheetBody(); showToast('请先选择或导入路线'); return; }
             playback.togglePlayPause();
           });
-          shadow.getElementById('pill-real').addEventListener('click', function () {
+          pillRefs.realBtn.addEventListener('click', function () {
             passthrough.toggle();
             var ps = passthrough.getState();
             if (ps.isUsingRealLocation) {
@@ -2742,6 +2783,43 @@
               geoShim.stopNativeWatchForPassthrough();
             }
           });
+        }
+
+        function renderPill(eff, snap, ptState) {
+          var cfg = playback.getConfig();
+          var dotCls = ptState.isUsingRealLocation ? 'real' : (snap.status === 'PLAYING' ? 'on' : (eff.active ? 'pause' : ''));
+          if (isMinimized) {
+            ensurePillDom('mini');
+            hudPill.className = 'pill is-mini' + (ptState.isUsingRealLocation ? ' is-real' : '');
+            if (pillRefs.dot) pillRefs.dot.className = 'dot ' + dotCls;
+            return;
+          }
+          ensurePillDom('full');
+          hudPill.className = 'pill' + (ptState.isUsingRealLocation ? ' is-real' : '');
+          if (pillRefs.dot) pillRefs.dot.className = 'dot ' + dotCls;
+
+          var mainText = ptState.isTransitioningToReal
+            ? ('去真实 ' + Math.round(ptState.remainingTransitMeters) + 'm')
+            : (ptState.isRealLive ? '真实位置'
+              : (ptState.isReturningToSim ? ('回模拟 ' + Math.round(ptState.remainingTransitMeters) + 'm')
+                : (snap.status === 'PLAYING' ? Number(eff.speed).toFixed(1) + ' m/s'
+                  : (eff.active ? (snap.hasStaticPin ? '静态钉点' : '已驻留') : '未加载路线'))));
+          var subText = eff.active ? (Number(eff.latitude).toFixed(4) + ',' + Number(eff.longitude).toFixed(4) + ' · ' + cfg.coordSystem) : '点开导入路线';
+
+          if (pillRefs.main && pillRefs.main.textContent !== mainText) pillRefs.main.textContent = mainText;
+          if (pillRefs.sub && pillRefs.sub.textContent !== subText) pillRefs.sub.textContent = subText;
+
+          var isPlaying = snap.status === 'PLAYING';
+          if (pillRefs.playBtn && pillRefs.lastPlayIcon !== isPlaying) {
+            pillRefs.lastPlayIcon = isPlaying;
+            pillRefs.playBtn.innerHTML = isPlaying ? ICONS.pause : ICONS.play;
+          }
+          var isReal = !!ptState.isUsingRealLocation;
+          if (pillRefs.realBtn && pillRefs.lastRealIcon !== isReal) {
+            pillRefs.lastRealIcon = isReal;
+            pillRefs.realBtn.innerHTML = isReal ? ICONS.returnSim : ICONS.crosshair;
+            pillRefs.realBtn.title = isReal ? '返回模拟位置' : '切回真实位置';
+          }
         }
 
         function escHtml(str) {
@@ -2782,10 +2860,10 @@
               '  <div class="mono" id="ctrl-coords">' + (eff.active ? (Number(eff.latitude).toFixed(6) + ', ' + Number(eff.longitude).toFixed(6) + ' · ' + Number(eff.speed).toFixed(1) + ' m/s') : '当前未激活定位输出，请在「路线」导入或选点') + '</div>',
               '  <input type="range" id="ctrl-seek" min="0" max="1000" value="' + Math.round(snap.progress * 1000) + '" ' + (snap.totalDistanceMeters > 0 ? '' : 'disabled') + ' />',
               '  <div class="btn-row">',
-              '    <button class="btn pri" id="ctrl-play">' + (snap.status === 'PLAYING' ? '暂停回放' : '开始回放') + '</button>',
-              '    <button class="btn" id="ctrl-stop">重置</button>',
-              '    <button class="btn ' + (ptState.isUsingRealLocation ? 'danger' : 'tonal') + '" id="ctrl-real">' + (ptState.isUsingRealLocation ? '返回模拟位置' : '切回真实位置') + '</button>',
-              '    <button class="btn out sm" id="ctrl-min">收起为圆点</button>',
+              '    <button class="btn pri" id="ctrl-play">' + (snap.status === 'PLAYING' ? ICONS.pause + '<span>暂停回放</span>' : ICONS.play + '<span>开始回放</span>') + '</button>',
+              '    <button class="btn" id="ctrl-stop">' + ICONS.stop + '<span>重置</span></button>',
+              '    <button class="btn ' + (ptState.isUsingRealLocation ? 'danger' : 'tonal') + '" id="ctrl-real">' + (ptState.isUsingRealLocation ? ICONS.returnSim + '<span>返回模拟位置</span>' : ICONS.crosshair + '<span>切回真实位置</span>') + '</button>',
+              '    <button class="btn out sm" id="ctrl-min">' + ICONS.minimize + '<span>收起为圆点</span></button>',
               '  </div>',
               '</div>',
               '<div class="card">',
@@ -3136,11 +3214,12 @@
         renderPill(computeEffectiveLocation(), playback.getSnapshot(), passthrough.getState());
       };
 
-      if (document.body || document.documentElement) {
-        mountUi();
-      }
       if (typeof document !== 'undefined') {
-        document.addEventListener('DOMContentLoaded', mountUi, { once: true });
+        if (document.body) {
+          mountUi();
+        } else {
+          document.addEventListener('DOMContentLoaded', mountUi, { once: true });
+        }
       }
     }
   }

@@ -12,13 +12,21 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.1'));
+  assert.ok(scriptSrc.includes('// @version      1.2.2'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
   assert.ok(scriptSrc.includes('// @grant        GM_setValue'));
   assert.ok(scriptSrc.includes('// @grant        unsafeWindow'));
   assert.ok(!scriptSrc.includes('@noframes'), 'Should not set @noframes so iframes receive geo/filter hooks');
   assert.ok(!scriptSrc.includes('！'), 'No fullwidth exclamation marks in UI strings');
+  // Closed overlay layers must never block clicks on underlying host pages
+  assert.match(scriptSrc, /\.backdrop\{[^}]*pointer-events:none;visibility:hidden/);
+  assert.match(scriptSrc, /\.backdrop\.open\{[^}]*pointer-events:auto;visibility:visible/);
+  assert.match(scriptSrc, /\.sheet\{[^}]*pointer-events:none;visibility:hidden/);
+  // Crisp inline SVG icons instead of broken Unicode/text glyphs
+  assert.ok(scriptSrc.includes('<svg viewBox="0 0 24 24"'));
+  assert.ok(!scriptSrc.includes("? '归' : '真'"));
+  assert.ok(!scriptSrc.includes('>⌃<'));
   // Check no emoji ranges in script
   assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(scriptSrc), false);
 });
