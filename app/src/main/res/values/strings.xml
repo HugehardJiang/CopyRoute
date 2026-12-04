@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CopyRoute</string>
+    <string name="notification_channel_name">CopyRoute Virtual Location</string>
+    <string name="notification_channel_description">Keeps virtual GPS route playback active in the background.</string>
+</resources>

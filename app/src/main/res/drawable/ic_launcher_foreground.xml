@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Warm paper route loop path inside 72dp safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,68 C26,68 24,54 32,46 C40,38 52,32 64,34 C76,36 82,48 76,60 C70,72 52,76 42,66 C36,60 44,48 56,50"
+        android:strokeColor="#FAF9F5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.5" />
+
+    <!-- Subtle start/waypoint marker on the loop -->
+    <path
+        android:fillColor="#FAF9F5"
+        android:pathData="M34,68 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" />
+
+    <!-- Outer halo for the active olive location dot -->
+    <path
+        android:fillColor="#FAF9F5"
+        android:pathData="M62,48 m-8.5,0 a8.5,8.5 0 1,0 17,0 a8.5,8.5 0 1,0 -17,0" />
+
+    <!-- Olive location dot -->
+    <path
+        android:fillColor="#5B7A4A"
+        android:pathData="M62,48 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+</vector>

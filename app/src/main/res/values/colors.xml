@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="paper_bg">#FAF9F5</color>
+    <color name="paper_surface">#F0EEE6</color>
+    <color name="ink_primary">#141413</color>
+    <color name="olive_accent">#5B7A4A</color>
+</resources>
