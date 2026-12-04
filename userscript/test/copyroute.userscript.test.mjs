@@ -12,8 +12,9 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.4'));
+  assert.ok(scriptSrc.includes('// @version      1.2.5'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
+  assert.ok(scriptSrc.includes('// @inject-into  page'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
   assert.ok(scriptSrc.includes('// @grant        GM_setValue'));
   assert.ok(scriptSrc.includes('// @grant        GM.getValue'));
@@ -306,4 +307,60 @@ test('GeoShim hooks geolocation, masks native toString, and enforces jump bridge
 
   fakeRoot.navigator.geolocation.clearWatch(wid);
   assert.equal(shim.getWatcherCount(), 0);
+});
+
+test('installMainWorldCore breaks out across Isolated World and patches prototype without window.Geolocation (WebKit Safari)', () => {
+  const listeners = new Map();
+  const acks = [];
+  const doc = {
+    hidden: false,
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      const list = listeners.get(ev.type) || [];
+      list.forEach((fn) => fn(ev));
+    }
+  };
+  const timers = [];
+  const proto = {
+    getCurrentPosition() {},
+    watchPosition() { return 99; },
+    clearWatch() {}
+  };
+  const geoInstance = Object.create(proto);
+  const fakeWin = {
+    document: doc,
+    location: { href: 'https://webvpn.neu.edu.cn/bdlp_h5_fitness_test/run' },
+    navigator: { geolocation: geoInstance, permissions: { query: async () => ({ state: 'prompt' }) } },
+    JSON: { parse: JSON.parse },
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    CustomEvent: class { constructor(t, init) { this.type = t; this.detail = init?.detail; } }
+  };
+
+  doc.addEventListener('test_ch:ack', (ev) => acks.push(JSON.parse(ev.detail)));
+
+  // Deserialize with Function constructor just like inline <script> injection to guarantee ZERO outer closure leaks!
+  const serialized = new Function('return (' + cr.installMainWorldCore.toString() + ')')();
+  serialized(fakeWin, 'test_ch', { spoofEnabled: true }, { enabled: true, excludedIds: [9], minKeepPerZone: 2 });
+
+  assert.ok(acks.length >= 1 && acks[0].ok === true);
+  assert.ok(geoInstance.watchPosition.toString().includes('[native code]'));
+  assert.ok(proto.watchPosition.toString().includes('[native code]'));
+
+  const fixes = [];
+  geoInstance.watchPosition((pos) => fixes.push(pos.coords));
+  doc.dispatchEvent(new fakeWin.CustomEvent('test_ch:push_loc', {
+    detail: JSON.stringify({ active: true, spoofEnabled: true, useRealLocation: false, latitude: 41.7632, longitude: 123.4083, speed: 2.8 })
+  }));
+  assert.equal(fixes.length, 1);
+  assert.equal(fixes[0].latitude, 41.7632);
+
+  // Verify NEU RunFilter JSON.parse inside isolated serialized core
+  const parsed = fakeWin.JSON.parse(JSON.stringify({ point_list: [{ vena_point_id: 9 }, { vena_point_id: 10 }, { vena_point_id: 11 }] }));
+  assert.deepEqual(parsed.point_list.map((p) => p.vena_point_id), [10, 11]);
 });
