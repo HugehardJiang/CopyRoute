@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CopyRoute
 // @namespace    https://github.com/HugehardJiang/CopyRoute
-// @version      1.2.7
+// @version      1.2.8
 // @description  原生路线回放、坐标转换、双向等速真实位置切回与 NEU 打卡点位过滤（适配 iOS/macOS Safari Userscripts / Stay / Tampermonkey）
 // @author       HugehardJiang
 // @match        *://*/*
@@ -1408,9 +1408,21 @@
       }
     }
 
-    function deepWalk(o, d, allowMutate) {
-      if (!o || typeof o !== 'object' || d > RF_MAX_DEPTH) return o;
-      if (rfState.budget++ > RF_BUDGET) return o;
+    function isSkippableNode(o) {
+      if (!o || typeof o !== 'object') return true;
+      if (o === root || (root.document && o === root.document)) return true;
+      if (typeof o.nodeType === 'number') return true;
+      if (o instanceof Date || o instanceof RegExp) return true;
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(o)) return true;
+      return false;
+    }
+
+    function deepWalk(o, d, allowMutate, seen) {
+      if (d > RF_MAX_DEPTH || rfState.budget++ > RF_BUDGET || isSkippableNode(o)) return o;
+      if (seen) {
+        if (seen.has(o)) return o;
+        try { seen.add(o); } catch (e) {}
+      }
 
       if (Array.isArray(o)) {
         var hit = 0;
@@ -1421,7 +1433,7 @@
         }
         if (allowMutate && hit > 0 && rfConfig.minKeepPerZone > 0 && (o.length - hit) < rfConfig.minKeepPerZone) {
           rfState.blockedCount += hit;
-          for (var b = 0; b < o.length; b++) deepWalk(o[b], d + 1, allowMutate);
+          for (var b = 0; b < o.length; b++) deepWalk(o[b], d + 1, allowMutate, seen);
           return o;
         }
         if (allowMutate && hit > 0) {
@@ -1438,10 +1450,10 @@
               rfState.lastCutAt = new Date().toTimeString().slice(0, 8);
               continue;
             }
-            deepWalk(item, d + 1, allowMutate);
+            deepWalk(item, d + 1, allowMutate, seen);
           }
         } else {
-          for (var k = 0; k < o.length; k++) deepWalk(o[k], d + 1, allowMutate);
+          for (var k = 0; k < o.length; k++) deepWalk(o[k], d + 1, allowMutate, seen);
         }
         return o;
       }
@@ -1449,18 +1461,18 @@
       recordSeen(o);
       if (!rfState.zoneName && o.run_zone_name) rfState.zoneName = String(o.run_zone_name);
       for (var prop in o) {
-        if (prop === '__ob__') continue;
+        if (!prop || prop.charAt(0) === '_' || prop.charAt(0) === '$') continue;
         var v;
         try { v = o[prop]; } catch (e) { continue; }
         if (v && typeof v === 'object') {
-          deepWalk(v, d + 1, allowMutate);
+          deepWalk(v, d + 1, allowMutate, seen);
         } else if (typeof v === 'string' && v.indexOf('vena_point_id') >= 0 && origJsonParse) {
           var firstCh = v.charAt(0);
           if (firstCh === '{' || firstCh === '[') {
             try {
               var sub = origJsonParse(v);
               var cutBefore = rfState.cutCount;
-              deepWalk(sub, d + 1, allowMutate);
+              deepWalk(sub, d + 1, allowMutate, seen);
               if (allowMutate && rfState.cutCount !== cutBefore) {
                 o[prop] = JSON.stringify(sub);
               }
@@ -1475,11 +1487,12 @@
     }
 
     function patchObj(o, srcTag) {
-      if (!isActiveUrl() || !o || typeof o !== 'object') return o;
+      if (!isActiveUrl() || isSkippableNode(o)) return o;
       var allowMutate = canFilter();
       rfState.budget = 0;
       var before = rfState.cutCount;
-      try { deepWalk(o, 0, allowMutate); } catch (e) {}
+      var seen = typeof WeakSet === 'function' ? new WeakSet() : null;
+      try { deepWalk(o, 0, allowMutate, seen); } catch (e) {}
       if (allowMutate && rfState.cutCount !== before) {
         rfState.lastSrc = srcTag || rfState.lastSrc || 'deep';
       }
@@ -1535,7 +1548,8 @@
           try { obj = origJsonParse(raw); } catch (e) { continue; }
           var before = rfState.cutCount;
           rfState.budget = 0;
-          try { deepWalk(obj, 0, allowMutate); } catch (e) {}
+          var seenStorage = typeof WeakSet === 'function' ? new WeakSet() : null;
+          try { deepWalk(obj, 0, allowMutate, seenStorage); } catch (e) {}
           if (allowMutate && rfState.cutCount !== before) {
             try { root.localStorage.setItem(k, JSON.stringify(obj)); } catch (e) {}
             rfState.lastSrc = rfState.lastSrc || 'storage';
@@ -1569,9 +1583,11 @@
       if (origJsonParse && !origJsonParse.__copyRouteRfHooked) {
         var hookedJsonParse = maskFn(function parse(text, reviver) {
           var res = origJsonParse.apply(root.JSON, arguments);
-          if (!reviver && isActiveUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
-            patchObj(res, 'JSON.parse');
-          }
+          try {
+            if (!reviver && isActiveUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
+              patchObj(res, 'JSON.parse');
+            }
+          } catch (e) {}
           return res;
         }, 'parse');
         hookedJsonParse.__copyRouteRfHooked = true;
@@ -1649,35 +1665,21 @@
 
   // ==================== 7. Geolocation & Sensor Shim (Anti-Detect + Jump Guard) ====================
   function createGeoShim(root) {
-    var origToString = Function.prototype.toString;
-    var nativeMap = (origToString && origToString.__copyRouteNativeMap) || (typeof WeakMap === 'function' ? new WeakMap() : null);
     var NATIVE_STALL_TIMEOUT_MS = 5000;
     var MAX_HANDOFF_BRIDGE_SPEED_MPS = 8.0;
     var BRIDGE_TICK_MS = 500;
 
     function maskNative(fn, name) {
       if (typeof fn !== 'function') return fn;
-      if (nativeMap) {
-        nativeMap.set(fn, 'function ' + (name || fn.name || '') + '() { [native code] }');
-      }
-      return fn;
-    }
-
-    if (origToString && !origToString.__copyRouteMasked) {
-      var maskedToString = function toString() {
-        if (nativeMap && nativeMap.has(this)) return nativeMap.get(this);
-        return origToString.call(this);
-      };
-      maskedToString.__copyRouteMasked = true;
-      maskedToString.__copyRouteNativeMap = nativeMap;
-      if (nativeMap) nativeMap.set(maskedToString, 'function toString() { [native code] }');
+      var nativeStr = 'function ' + (name || fn.name || '') + '() { [native code] }';
       try {
-        Object.defineProperty(Function.prototype, 'toString', {
-          value: maskedToString,
+        Object.defineProperty(fn, 'toString', {
+          value: function toString() { return nativeStr; },
           writable: true,
           configurable: true
         });
       } catch (e) {}
+      return fn;
     }
 
     var state = {
@@ -2468,24 +2470,17 @@
       win[CORE_GUARD] = true;
     }
 
-    var origToStr = Function.prototype.toString;
-    var nativeMap = (origToStr && origToStr.__copyRouteNativeMap) || (typeof WeakMap === 'function' ? new WeakMap() : null);
     function maskNative(fn, name) {
       if (typeof fn !== 'function') return fn;
-      if (nativeMap) nativeMap.set(fn, 'function ' + (name || fn.name || '') + '() { [native code] }');
-      return fn;
-    }
-    if (origToStr && !origToStr.__copyRouteMasked) {
-      var maskedToStr = function toString() {
-        if (nativeMap && nativeMap.has(this)) return nativeMap.get(this);
-        return origToStr.call(this);
-      };
-      maskedToStr.__copyRouteMasked = true;
-      maskedToStr.__copyRouteNativeMap = nativeMap;
-      if (nativeMap) nativeMap.set(maskedToStr, 'function toString() { [native code] }');
+      var nativeStr = 'function ' + (name || fn.name || '') + '() { [native code] }';
       try {
-        Object.defineProperty(Function.prototype, 'toString', { value: maskedToStr, writable: true, configurable: true });
+        Object.defineProperty(fn, 'toString', {
+          value: function toString() { return nativeStr; },
+          writable: true,
+          configurable: true
+        });
       } catch (e) {}
+      return fn;
     }
 
     // --- Geolocation + Permissions + Motion Hooks ---
@@ -2897,8 +2892,20 @@
         rfState.seenMap[k] = { id: idNum, address: addr, jingwei: jw };
       }
     }
-    function rfDeep(o, d, allowMutate) {
-      if (!o || typeof o !== 'object' || d > RF_MAX_DEPTH || rfState.budget++ > RF_BUDGET) return o;
+    function rfIsSkippable(o) {
+      if (!o || typeof o !== 'object') return true;
+      if (o === win || o === doc) return true;
+      if (typeof o.nodeType === 'number') return true;
+      if (o instanceof Date || o instanceof RegExp) return true;
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(o)) return true;
+      return false;
+    }
+    function rfDeep(o, d, allowMutate, seen) {
+      if (d > RF_MAX_DEPTH || rfState.budget++ > RF_BUDGET || rfIsSkippable(o)) return o;
+      if (seen) {
+        if (seen.has(o)) return o;
+        try { seen.add(o); } catch (e) {}
+      }
       if (Array.isArray(o)) {
         var hit = 0;
         for (var j = 0; j < o.length; j++) {
@@ -2907,7 +2914,7 @@
         }
         if (allowMutate && hit > 0 && rfConfig.minKeepPerZone > 0 && (o.length - hit) < rfConfig.minKeepPerZone) {
           rfState.blockedCount += hit;
-          for (var b = 0; b < o.length; b++) rfDeep(o[b], d + 1, allowMutate);
+          for (var b = 0; b < o.length; b++) rfDeep(o[b], d + 1, allowMutate, seen);
           return o;
         }
         if (allowMutate && hit > 0) {
@@ -2923,28 +2930,28 @@
               rfState.lastCutAt = new Date().toTimeString().slice(0, 8);
               continue;
             }
-            rfDeep(o[i], d + 1, allowMutate);
+            rfDeep(o[i], d + 1, allowMutate, seen);
           }
         } else {
-          for (var k = 0; k < o.length; k++) rfDeep(o[k], d + 1, allowMutate);
+          for (var k = 0; k < o.length; k++) rfDeep(o[k], d + 1, allowMutate, seen);
         }
         return o;
       }
       rfRecordSeen(o);
       if (!rfState.zoneName && o.run_zone_name) rfState.zoneName = String(o.run_zone_name);
       for (var prop in o) {
-        if (prop === '__ob__') continue;
+        if (!prop || prop.charAt(0) === '_' || prop.charAt(0) === '$') continue;
         var v;
         try { v = o[prop]; } catch (e) { continue; }
         if (v && typeof v === 'object') {
-          rfDeep(v, d + 1, allowMutate);
+          rfDeep(v, d + 1, allowMutate, seen);
         } else if (typeof v === 'string' && v.indexOf('vena_point_id') >= 0 && origJsonParse) {
           var fch = v.charAt(0);
           if (fch === '{' || fch === '[') {
             try {
               var sub = origJsonParse(v);
               var beforeCut = rfState.cutCount;
-              rfDeep(sub, d + 1, allowMutate);
+              rfDeep(sub, d + 1, allowMutate, seen);
               if (allowMutate && rfState.cutCount !== beforeCut) o[prop] = JSON.stringify(sub);
             } catch (e) {}
           }
@@ -2954,11 +2961,12 @@
       return o;
     }
     function rfPatch(o, src) {
-      if (!isNeuUrl() || !o || typeof o !== 'object') return o;
+      if (!isNeuUrl() || rfIsSkippable(o)) return o;
       var allow = rfCanFilter();
       rfState.budget = 0;
       var before = rfState.cutCount;
-      try { rfDeep(o, 0, allow); } catch (e) {}
+      var seen = typeof WeakSet === 'function' ? new WeakSet() : null;
+      try { rfDeep(o, 0, allow, seen); } catch (e) {}
       if (allow && rfState.cutCount !== before) rfState.lastSrc = src || rfState.lastSrc || 'deep';
       return o;
     }
@@ -3002,7 +3010,8 @@
           try { obj = origJsonParse(raw); } catch (e) { continue; }
           var before = rfState.cutCount;
           rfState.budget = 0;
-          try { rfDeep(obj, 0, allow); } catch (e) {}
+          var seenStorage = typeof WeakSet === 'function' ? new WeakSet() : null;
+          try { rfDeep(obj, 0, allow, seenStorage); } catch (e) {}
           if (allow && rfState.cutCount !== before) {
             try { win.localStorage.setItem(k, JSON.stringify(obj)); } catch (e) {}
             rfState.lastSrc = rfState.lastSrc || 'storage';
@@ -3044,9 +3053,11 @@
     if (origJsonParse && !origJsonParse.__copyRouteRfHooked) {
       var hookedParse = maskNative(function parse(text, reviver) {
         var res = origJsonParse.apply(win.JSON, arguments);
-        if (!reviver && isNeuUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
-          rfPatch(res, 'JSON.parse');
-        }
+        try {
+          if (!reviver && isNeuUrl() && typeof text === 'string' && text.indexOf('vena_point_id') >= 0) {
+            rfPatch(res, 'JSON.parse');
+          }
+        } catch (e) {}
         return res;
       }, 'parse');
       hookedParse.__copyRouteRfHooked = true;
@@ -3474,6 +3485,26 @@
 
     // ==================== 11. BUUGOO Material Design 3 Shadow DOM UI (Top Frame Only) ====================
     if (IS_TOP_FRAME) {
+      var runtimeErrors = [];
+      var pushRuntimeErr = function (msg) {
+        var s = String(msg || '').replace(/\s+/g, ' ').trim();
+        if (!s) return;
+        if (s.length > 90) s = s.slice(0, 87) + '...';
+        if (runtimeErrors.length >= 3) runtimeErrors.shift();
+        runtimeErrors.push(s);
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        try {
+          window.addEventListener('error', function (ev) {
+            pushRuntimeErr((ev && ev.message) || 'window error');
+          });
+          window.addEventListener('unhandledrejection', function (ev) {
+            var r = ev && ev.reason;
+            pushRuntimeErr('Promise: ' + ((r && r.message) ? r.message : String(r || 'rejected')));
+          });
+        } catch (e) {}
+      }
+
       var mountUi = function () {
         if (document.getElementById('copyroute-shadow-host')) return;
         var rootEl = document.body || document.documentElement;
@@ -3489,7 +3520,8 @@
         var CSS = [
           ':host{--canvas:#FAF9F5;--surface:#FFFFFF;--surface-low:#F2F0E8;--surface-con:#EBE8DE;--surface-high:#E3E0D4;--surface-highest:#DAD6C8;--ink:#141413;--text-2:#5E5D59;--muted:#87867F;--accent:#5B7A4A;--primary-con:#DBE8D0;--on-primary-con:#1A3012;--danger:#B53333;--danger-soft:rgba(181,51,51,.10);--warn:#A0701C;--warn-soft:#FAF3E6;--outline:rgba(20,20,19,.14);--hairline:rgba(20,20,19,.08);--inverse:#292927;--on-inverse:#F6F5F0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;color:var(--ink)}',
           '*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
-          '.hud-wrap{position:fixed;right:14px;bottom:calc(78px + env(safe-area-inset-bottom,0px));pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none;will-change:transform}',
+          '.hud-wrap{position:fixed;right:14px;bottom:calc(78px + env(safe-area-inset-bottom,0px));pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none;will-change:transform;transition:opacity .16s}',
+          '.hud-wrap.hidden{opacity:0;pointer-events:none;visibility:hidden}',
           '.hud-wrap.dragging{transition:none !important}',
           '.pill{display:flex;align-items:center;gap:8px;height:44px;padding:0 8px 0 12px;border-radius:999px;background:var(--surface);border:1px solid var(--outline);box-shadow:0 6px 20px rgba(20,20,19,.13),0 2px 5px rgba(20,20,19,.07);color:var(--ink);transition:background-color .18s,color .18s,border-color .18s}',
           '.pill.is-real{background:var(--danger);border-color:var(--danger);color:#FAF9F5}',
@@ -3630,6 +3662,7 @@
           isExpanded = !!flag;
           backdrop.classList.toggle('open', isExpanded);
           sheet.classList.toggle('open', isExpanded);
+          hudWrap.classList.toggle('hidden', isExpanded);
           if (isExpanded) renderSheetBody();
         }
 
@@ -4345,8 +4378,27 @@
               '<div class="card">',
               '  <div class="card-hd"><span class="card-ttl">iPhone Safari 使用提示</span></div>',
               '  <div class="sub">1. Safari 切到后台或锁屏后会挂起脚本计时器，运行期间请保持 Safari 在前台亮屏并开启「Safari 前台保持亮屏」开关（Wake Lock 状态：' + (wakeLock.isSupported() ? (wakeLock.isActive() ? '已激活' : '就绪') : '需 iOS 16.4+') + '）。<br/>2. 已适配 iOS/macOS Safari（Userscripts / Stay / Tampermonkey），路线与配置跨域名自动同步。</div>',
+              '</div>',
+              '<div class="card">',
+              '  <div class="card-hd"><span class="card-ttl">地图与运行诊断</span></div>',
+              '  <div class="sub mono" id="set-diag" style="white-space:pre-wrap;word-break:break-word"></div>',
               '</div>'
             ].join('');
+
+            var diagEl = shadow.getElementById('set-diag');
+            if (diagEl) {
+              var hasAmap = false;
+              var canvasCount = 0;
+              try { hasAmap = !!(PAGE_WIN && PAGE_WIN.AMap) || (typeof window !== 'undefined' && !!window.AMap); } catch (e) {}
+              try {
+                if (typeof document !== 'undefined' && document.querySelectorAll) {
+                  canvasCount = document.querySelectorAll('canvas').length;
+                }
+              } catch (e) {}
+              var diagLine = 'AMap=' + (hasAmap ? '已加载' : '未加载') + ' · Canvas=' + canvasCount + ' · 错误=' + runtimeErrors.length;
+              if (runtimeErrors.length) diagLine += '\n' + runtimeErrors.join(' | ');
+              diagEl.textContent = diagLine;
+            }
 
             shadow.getElementById('set-sen-row').onclick = function (e) {
               var sw = e.currentTarget.querySelector('.sw');

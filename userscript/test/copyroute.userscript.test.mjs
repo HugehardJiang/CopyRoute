@@ -12,7 +12,7 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.7'));
+  assert.ok(scriptSrc.includes('// @version      1.2.8'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @inject-into  page'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
@@ -22,10 +22,11 @@ test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// @grant        unsafeWindow'));
   assert.ok(!scriptSrc.includes('@noframes'), 'Should not set @noframes so iframes receive geo/filter hooks');
   assert.ok(!scriptSrc.includes('！'), 'No fullwidth exclamation marks in UI strings');
-  // Closed overlay layers must never block clicks on underlying host pages
+  // Closed overlay layers and open-sheet hidden pill checks
   assert.match(scriptSrc, /\.backdrop\{[^}]*pointer-events:none;visibility:hidden/);
   assert.match(scriptSrc, /\.backdrop\.open\{[^}]*pointer-events:auto;visibility:visible/);
   assert.match(scriptSrc, /\.sheet\{[^}]*pointer-events:none;visibility:hidden/);
+  assert.match(scriptSrc, /\.hud-wrap\.hidden\{[^}]*pointer-events:none;visibility:hidden/);
   // Performance & iOS Safari polish checks
   assert.ok(!/\.backdrop\.open\{[^}]*backdrop-filter:blur/.test(scriptSrc));
   assert.ok(scriptSrc.includes('max-height:82dvh'));
@@ -277,6 +278,15 @@ test('NeuRunFilterEngine URL gate, JSON.parse hook, minKeepPerZone=2 guard, and 
   fakeRoot.location.href = 'https://example.com/other';
   const untouched = fakeRoot.JSON.parse(raw);
   assert.equal(untouched.point_list.length, 5);
+
+  // Circular references, DOM-like nodeType nodes, and _/$ private keys must not throw
+  fakeRoot.location.href = 'https://webvpn.neu.edu.cn/bdlp_h5_fitness_test/run';
+  const circular = { _private: { vena_point_id: 9 }, $el: { nodeType: 1, vena_point_id: 9 }, point_list: [{ vena_point_id: 9 }, { vena_point_id: 11 }, { vena_point_id: 12 }] };
+  circular.self = circular;
+  fakeStore.commit('CIRCULAR', circular);
+  assert.deepEqual(circular.point_list.map((p) => p.vena_point_id), [11, 12]);
+  assert.equal(circular._private.vena_point_id, 9);
+  assert.equal(circular.$el.vena_point_id, 9);
 });
 
 test('GeoShim hooks geolocation, masks native toString, and enforces jump bridge', () => {
@@ -351,9 +361,12 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
   doc.addEventListener('test_ch:ack', (ev) => acks.push(JSON.parse(ev.detail)));
 
   // Deserialize with Function constructor just like inline <script> injection to guarantee ZERO outer closure leaks!
+  const origFnProtoToStr = Function.prototype.toString;
   const serialized = new Function('return (' + cr.installMainWorldCore.toString() + ')')();
   serialized(fakeWin, 'test_ch', { spoofEnabled: true }, { enabled: true, excludedIds: [9], minKeepPerZone: 2 });
 
+  // Global Function.prototype.toString must NOT be overwritten (preserves Safari JSC / AMap WebWorkers)
+  assert.equal(Function.prototype.toString, origFnProtoToStr);
   assert.ok(acks.length >= 1 && acks[0].ok === true);
   assert.ok(geoInstance.watchPosition.toString().includes('[native code]'));
   assert.ok(proto.watchPosition.toString().includes('[native code]'));
@@ -380,7 +393,19 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
   doc.dispatchEvent(new fakeWin.CustomEvent('test_ch:ping'));
   assert.equal(acks[acks.length - 1].deliverCount, 1);
 
-  // Verify NEU RunFilter JSON.parse inside isolated serialized core
+  // Verify NEU RunFilter JSON.parse inside isolated serialized core & circular safety on vm.$data
   const parsed = fakeWin.JSON.parse(JSON.stringify({ point_list: [{ vena_point_id: 9 }, { vena_point_id: 10 }, { vena_point_id: 11 }] }));
   assert.deepEqual(parsed.point_list.map((p) => p.vena_point_id), [10, 11]);
+
+  const vmData = {
+    $el: { nodeType: 1 },
+    _internal: { list: [{ vena_point_id: 9 }] },
+    point_list: [{ vena_point_id: 9 }, { vena_point_id: 10 }, { vena_point_id: 11 }]
+  };
+  vmData.self = vmData;
+  fakeWin.getApp = () => ({ $vm: { $data: vmData, $children: [] } });
+  fakeWin.document.dispatchEvent(new fakeWin.CustomEvent('test_ch:push_rf', {
+    detail: JSON.stringify({ enabled: true, excludedIds: [9], minKeepPerZone: 2 })
+  }));
+  assert.deepEqual(vmData.point_list.map((p) => p.vena_point_id), [10, 11]);
 });
