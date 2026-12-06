@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CopyRoute
 // @namespace    https://github.com/HugehardJiang/CopyRoute
-// @version      1.2.8
+// @version      1.2.9
 // @description  原生路线回放、坐标转换、双向等速真实位置切回与 NEU 打卡点位过滤（适配 iOS/macOS Safari Userscripts / Stay / Tampermonkey）
 // @author       HugehardJiang
 // @match        *://*/*
@@ -1035,11 +1035,14 @@
   // ==================== 5. Real Location Passthrough (Bidirectional Equal-Speed Pursuit) ====================
   var RealLocationPassthrough = (function () {
     var ARRIVAL_TOLERANCE_METERS = 3.0;
+    var STALE_REAL_FIX_MS = 15000;
+    var MAX_ACCEPT_ACCURACY_METERS = 200;
 
     function create(playbackEngine) {
       var phase = 'INACTIVE'; // INACTIVE | TRANSITING_TO_REAL | REAL_LIVE | RETURNING_TO_SIM
       var curWgs = null; // { lat, lon, speedMps, bearingDeg, altitude, accuracy }
       var realTargetWgs = null;
+      var realFixError = '';
       var resumeSimOnReturn = false;
       var lastStepMs = 0;
 
@@ -1049,18 +1052,30 @@
         return null;
       }
 
+      function setRealFixError(msg) {
+        if (msg) realFixError = String(msg);
+      }
+
       function updateRealFix(lat, lon, accuracy, altitude, speedMps, headingDeg) {
         if (!isFinite(lat) || !isFinite(lon)) return;
+        var acc = isFinite(accuracy) && accuracy > 0 ? accuracy : 8.0;
+        if (acc > MAX_ACCEPT_ACCURACY_METERS) {
+          if (!realTargetWgs) {
+            realFixError = 'GPS 精度过低（±' + Math.round(acc) + 'm），等待精确锁定';
+          }
+          return;
+        }
+        realFixError = '';
         realTargetWgs = {
           lat: lat,
           lon: lon,
-          accuracy: isFinite(accuracy) && accuracy > 0 ? accuracy : 8.0,
+          accuracy: acc,
           altitude: isFinite(altitude) ? altitude : 42.0,
           speedMps: isFinite(speedMps) && speedMps >= 0 ? speedMps : 0.0,
           bearingDeg: isFinite(headingDeg) && headingDeg >= 0 ? headingDeg : 0.0,
           updatedAt: Date.now()
         };
-        if (phase === 'REAL_LIVE') {
+        if (phase === 'REAL_LIVE' && !curWgs) {
           curWgs = Object.assign({}, realTargetWgs);
         }
       }
@@ -1109,6 +1124,10 @@
         var snap = playbackEngine.getSnapshot();
         var sim = getFallbackSimWgs();
         var startLoc = (phase === 'RETURNING_TO_SIM' && curWgs) ? curWgs : sim;
+        realFixError = '';
+        if (realTargetWgs && (Date.now() - realTargetWgs.updatedAt) > STALE_REAL_FIX_MS) {
+          realTargetWgs = null;
+        }
         if (snap.status === 'PLAYING') {
           resumeSimOnReturn = true;
           playbackEngine.pause();
@@ -1134,6 +1153,8 @@
       }
 
       function returnToSimulated(autoPlayOnArrival) {
+        realTargetWgs = null;
+        realFixError = '';
         if (typeof autoPlayOnArrival === 'boolean') {
           resumeSimOnReturn = autoPlayOnArrival;
         }
@@ -1165,6 +1186,8 @@
         phase = 'INACTIVE';
         resumeSimOnReturn = false;
         curWgs = null;
+        realTargetWgs = null;
+        realFixError = '';
         lastStepMs = 0;
       }
 
@@ -1189,7 +1212,16 @@
           }
         } else if (phase === 'REAL_LIVE') {
           if (realTargetWgs) {
-            curWgs = Object.assign({}, realTargetWgs);
+            if (!curWgs) {
+              curWgs = Object.assign({}, realTargetWgs);
+            } else {
+              var liveDist = GeoMath.haversineMeters(curWgs.lat, curWgs.lon, realTargetWgs.lat, realTargetWgs.lon);
+              if (liveDist > 15.0) {
+                stepToward(realTargetWgs, dtSec, cfg, 0);
+              } else {
+                curWgs = Object.assign({}, realTargetWgs);
+              }
+            }
           }
         } else if (phase === 'RETURNING_TO_SIM') {
           var sim = getFallbackSimWgs();
@@ -1230,7 +1262,11 @@
           willResumeOnArrival: resumeSimOnReturn,
           remainingTransitMeters: remaining,
           currentWgs: curWgs ? Object.assign({}, curWgs) : null,
-          hasRealFix: !!realTargetWgs
+          hasRealFix: !!realTargetWgs,
+          realFixError: realFixError,
+          realFixAccuracy: realTargetWgs ? realTargetWgs.accuracy : null,
+          realTargetLat: realTargetWgs ? realTargetWgs.lat : null,
+          realTargetLon: realTargetWgs ? realTargetWgs.lon : null
         };
       }
 
@@ -1238,6 +1274,7 @@
         enableRealLocation: enableRealLocation,
         returnToSimulated: returnToSimulated,
         setResumeOnArrival: setResumeOnArrival,
+        setRealFixError: setRealFixError,
         disable: disable,
         toggle: toggle,
         updateRealFix: updateRealFix,
@@ -1701,7 +1738,19 @@
     var pendingOnce = new Set();
     var nextWatchId = 1;
     var nativeWatchId = null;
+    var nativeWatchFallbackUsed = false;
     var deliverCount = 0;
+    var lastGlobalLat = null;
+    var lastGlobalLon = null;
+    var lastGlobalAt = 0;
+
+    function recordDelivered(lat, lon, ts) {
+      if (isFinite(lat) && isFinite(lon)) {
+        lastGlobalLat = lat;
+        lastGlobalLon = lon;
+        lastGlobalAt = ts || Date.now();
+      }
+    }
     var onRealFixCb = null;
     var onPermissionErrorCb = null;
 
@@ -2077,11 +2126,9 @@
         }
         if (!nowPassthrough) {
           var snapPos = makePosition(state);
-          var nowTs = Date.now();
           watchers.forEach(function (w) {
             if (!w.activeWatcher || typeof w.success !== 'function') return;
             deliverWithJumpGuard(w, snapPos, state.latitude, state.longitude);
-            w.lastDeliveredAt = nowTs;
           });
         }
       }
@@ -2503,7 +2550,19 @@
     var pendingOnce = new Set();
     var nextWatchId = 1;
     var nativeWatchId = null;
+    var nativeWatchFallbackUsed = false;
     var deliverCount = 0;
+    var lastGlobalLat = null;
+    var lastGlobalLon = null;
+    var lastGlobalAt = 0;
+
+    function recordDelivered(lat, lon, ts) {
+      if (isFinite(lat) && isFinite(lon)) {
+        lastGlobalLat = lat;
+        lastGlobalLon = lon;
+        lastGlobalAt = ts || Date.now();
+      }
+    }
 
     var origGeoObj = win.navigator && win.navigator.geolocation ? win.navigator.geolocation : null;
     var origGeoProto = (win.Geolocation && win.Geolocation.prototype)
@@ -2584,17 +2643,20 @@
         w.lastDeliveredLat = isFinite(targetLat) ? targetLat : null;
         w.lastDeliveredLon = isFinite(targetLon) ? targetLon : null;
         w.lastDeliveredAt = now;
+        recordDelivered(w.lastDeliveredLat, w.lastDeliveredLon, now);
         return;
       }
       var dist = haversineJs(w.lastDeliveredLat, w.lastDeliveredLon, targetLat, targetLon);
-      var dtSec = w.lastDeliveredAt > 0 ? Math.max(0.25, (now - w.lastDeliveredAt) / 1000.0) : 1.0;
-      var maxStep = Math.max(4.0, MAX_HANDOFF_BRIDGE_SPEED_MPS * dtSec);
+      var dtSec = w.lastDeliveredAt > 0 ? Math.max(0.25, Math.min(2.0, (now - w.lastDeliveredAt) / 1000.0)) : 0.5;
+      var bridgeSpeed = Math.max(1.5, Math.min(MAX_HANDOFF_BRIDGE_SPEED_MPS, (state.speed && state.speed > 0.5) ? state.speed : 3.2));
+      var maxStep = Math.max(4.0, bridgeSpeed * dtSec);
       if (dist <= maxStep) {
         clearBridgeTimer(w);
         try { w.success(rawPos); deliverCount++; } catch (e) {}
         w.lastDeliveredLat = targetLat;
         w.lastDeliveredLon = targetLon;
         w.lastDeliveredAt = now;
+        recordDelivered(targetLat, targetLon, now);
         return;
       }
       w.pendingBridgeTarget = { lat: targetLat, lon: targetLon, rawPos: rawPos };
@@ -2603,22 +2665,25 @@
         if (!w.activeWatcher || !w.pendingBridgeTarget) { clearBridgeTimer(w); return; }
         var t = w.pendingBridgeTarget;
         var rem = haversineJs(w.lastDeliveredLat, w.lastDeliveredLon, t.lat, t.lon);
-        var stepM = MAX_HANDOFF_BRIDGE_SPEED_MPS * (BRIDGE_TICK_MS / 1000.0);
+        var activeBridgeSpd = Math.max(1.5, Math.min(MAX_HANDOFF_BRIDGE_SPEED_MPS, (state.speed && state.speed > 0.5) ? state.speed : 3.2));
+        var stepM = activeBridgeSpd * (BRIDGE_TICK_MS / 1000.0);
         if (rem <= stepM) {
           clearBridgeTimer(w);
           try { w.success(t.rawPos); deliverCount++; } catch (e) {}
           w.lastDeliveredLat = t.lat;
           w.lastDeliveredLon = t.lon;
           w.lastDeliveredAt = Date.now();
+          recordDelivered(t.lat, t.lon, w.lastDeliveredAt);
           return;
         }
         var frac = stepM / rem;
         var nextLat = w.lastDeliveredLat + (t.lat - w.lastDeliveredLat) * frac;
         var nextLon = w.lastDeliveredLon + (t.lon - w.lastDeliveredLon) * frac;
-        try { w.success(cloneWithCoords(t.rawPos, nextLat, nextLon, MAX_HANDOFF_BRIDGE_SPEED_MPS)); deliverCount++; } catch (e) {}
+        try { w.success(cloneWithCoords(t.rawPos, nextLat, nextLon, activeBridgeSpd)); deliverCount++; } catch (e) {}
         w.lastDeliveredLat = nextLat;
         w.lastDeliveredLon = nextLon;
         w.lastDeliveredAt = Date.now();
+        recordDelivered(nextLat, nextLon, w.lastDeliveredAt);
       }, BRIDGE_TICK_MS);
     }
 
@@ -2627,7 +2692,7 @@
     }
 
     function shouldPassthroughNative() {
-      return !state.spoofEnabled || !hasValidCoords() || !!state.useRealLocation;
+      return !state.spoofEnabled || !hasValidCoords() || (!!state.useRealLocation && !state.active);
     }
 
     function attachNativeWatcher(w) {
@@ -2681,7 +2746,14 @@
       if (shouldPassthroughNative() && origGetCurrent) return origGetCurrent(success, error, options);
       if (hasValidCoords()) {
         if (typeof success === 'function') {
-          var pos = makePosition(state);
+          var nowGc = Date.now();
+          var pos;
+          if (lastGlobalLat !== null && lastGlobalLon !== null && (nowGc - lastGlobalAt) < 120000 && haversineJs(lastGlobalLat, lastGlobalLon, state.latitude, state.longitude) > 15.0) {
+            pos = cloneWithCoords(makePosition(state), lastGlobalLat, lastGlobalLon, state.speed);
+          } else {
+            pos = makePosition(state);
+            recordDelivered(state.latitude, state.longitude, nowGc);
+          }
           win.setTimeout(function () { try { success(pos); deliverCount++; } catch (e) {} }, 8);
         }
         return;
@@ -2720,13 +2792,24 @@
       if (shouldPassthroughNative() && origWatch) {
         attachNativeWatcher(w);
       } else if (hasValidCoords() && typeof success === 'function') {
-        var pos = makePosition(state);
-        w.lastDeliveredLat = state.latitude;
-        w.lastDeliveredLon = state.longitude;
-        w.lastDeliveredAt = Date.now();
-        win.setTimeout(function () {
-          if (watchers.has(id)) { try { success(pos); deliverCount++; } catch (e) {} }
-        }, 10);
+        var nowWp = Date.now();
+        if (lastGlobalLat !== null && lastGlobalLon !== null && (nowWp - lastGlobalAt) < 120000 && haversineJs(lastGlobalLat, lastGlobalLon, state.latitude, state.longitude) > 15.0) {
+          w.lastDeliveredLat = lastGlobalLat;
+          w.lastDeliveredLon = lastGlobalLon;
+          w.lastDeliveredAt = lastGlobalAt;
+          win.setTimeout(function () {
+            if (watchers.has(id)) deliverWithJumpGuard(w, makePosition(state), state.latitude, state.longitude);
+          }, 10);
+        } else {
+          var pos = makePosition(state);
+          w.lastDeliveredLat = state.latitude;
+          w.lastDeliveredLon = state.longitude;
+          w.lastDeliveredAt = nowWp;
+          recordDelivered(state.latitude, state.longitude, nowWp);
+          win.setTimeout(function () {
+            if (watchers.has(id)) { try { success(pos); deliverCount++; } catch (e) {} }
+          }, 10);
+        }
       }
       return id;
     }, 'watchPosition');
@@ -2811,11 +2894,9 @@
         }
         if (!nowPassthrough) {
           var snapPos = makePosition(state);
-          var nowTs = Date.now();
           watchers.forEach(function (w) {
             if (!w.activeWatcher || typeof w.success !== 'function') return;
             deliverWithJumpGuard(w, snapPos, state.latitude, state.longitude);
-            w.lastDeliveredAt = nowTs;
           });
         }
       }
@@ -3110,33 +3191,65 @@
         if (isNeuUrl()) { rfHookStore(); rfSweep(); rfSyncStorage(); }
         sendBack('ack', { ok: true, watchers: watchers.size, deliverCount: deliverCount, rfTelemetry: getRfTelemetry() });
       });
+      function sendNativeFix(pos) {
+        if (pos && pos.coords) {
+          sendBack('real_fix', {
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude,
+            acc: pos.coords.accuracy,
+            alt: pos.coords.altitude,
+            spd: pos.coords.speed,
+            hdg: pos.coords.heading
+          });
+        }
+      }
+      function startNativeWatchInternal(highAcc) {
+        if (!origWatch) return;
+        if (nativeWatchId !== null && origClear) {
+          try { origClear(nativeWatchId); } catch (e) {}
+          nativeWatchId = null;
+        }
+        try {
+          nativeWatchId = origWatch(
+            sendNativeFix,
+            function (err) {
+              if (nativeWatchId !== null && origClear) { try { origClear(nativeWatchId); } catch (e) {} }
+              nativeWatchId = null;
+              if (err && err.code === 1) {
+                sendBack('real_fix_err', { code: 1, message: 'Safari 未授予此网站定位权限，请在地址栏网站设置中允许定位' });
+              } else if (err && err.code === 3 && highAcc && !nativeWatchFallbackUsed) {
+                nativeWatchFallbackUsed = true;
+                sendBack('real_fix_err', { code: 3, message: '高精度 GPS 超时，正在切换标准定位重试' });
+                startNativeWatchInternal(false);
+              } else {
+                sendBack('real_fix_err', { code: err ? err.code : 2, message: '暂时无法获取真实定位，请移至室外开阔处并开启精确位置' });
+              }
+            },
+            { enableHighAccuracy: highAcc, maximumAge: highAcc ? 0 : 5000, timeout: 15000 }
+          );
+        } catch (e) {}
+      }
       eventHub.addEventListener(ch + ':native_ctrl', function (ev) {
         var d = parseDetail(ev);
         if (!d) return;
         if (d.cmd === 'startWatch') {
-          if (nativeWatchId === null && origWatch) {
+          nativeWatchFallbackUsed = false;
+          if (origGetCurrent) {
             try {
-              nativeWatchId = origWatch(
-                function (pos) {
-                  if (pos && pos.coords) {
-                    sendBack('real_fix', {
-                      lat: pos.coords.latitude,
-                      lon: pos.coords.longitude,
-                      acc: pos.coords.accuracy,
-                      alt: pos.coords.altitude,
-                      spd: pos.coords.speed,
-                      hdg: pos.coords.heading
-                    });
-                  }
+              origGetCurrent(
+                sendNativeFix,
+                function () {
+                  try { origGetCurrent(sendNativeFix, function () {}, { enableHighAccuracy: false, maximumAge: 5000, timeout: 8000 }); } catch (e2) {}
                 },
-                function () {},
-                { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 }
+                { enableHighAccuracy: true, maximumAge: 0, timeout: 8000 }
               );
             } catch (e) {}
           }
+          startNativeWatchInternal(true);
         } else if (d.cmd === 'stopWatch') {
           if (nativeWatchId !== null && origClear) { try { origClear(nativeWatchId); } catch (e) {} }
           nativeWatchId = null;
+          nativeWatchFallbackUsed = false;
         } else if (d.cmd === 'singleFix') {
           if (!origGetCurrent) { sendBack('single_fix', { ok: false }); return; }
           origGetCurrent(
@@ -3183,6 +3296,7 @@
       rfTelemetry: { activeOnPage: false, enabled: initData.runFilter.enabled !== false, zoneName: '', cutCount: 0, blockedCount: 0, lastCutAt: '', lastSrc: '', livePointCount: null, removedIds: [], seenPoints: [] }
     };
     var realFixHandler = null;
+    var realFixErrHandler = null;
     var pendingSingleFixCbs = [];
 
     function dispatchBridge(suffix, dataObj) {
@@ -3215,6 +3329,11 @@
         var d = null;
         try { d = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail; } catch (e) {}
         if (d && typeof realFixHandler === 'function') realFixHandler(d.lat, d.lon, d.acc, d.alt, d.spd, d.hdg);
+      });
+      listenHub.addEventListener(BRIDGE_CH + ':real_fix_err', function (ev) {
+        var d = null;
+        try { d = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail; } catch (e) {}
+        if (d && typeof realFixErrHandler === 'function') realFixErrHandler(d.message, d.code);
       });
       listenHub.addEventListener(BRIDGE_CH + ':single_fix', function (ev) {
         var d = null;
@@ -3296,7 +3415,10 @@
         pendingSingleFixCbs.push({ onOk: onOk, onErr: onErr });
         dispatchBridge('native_ctrl', { cmd: 'singleFix' });
       },
-      setCallbacks: function (cbs) { realFixHandler = cbs && cbs.onRealFix; }
+      setCallbacks: function (cbs) {
+        realFixHandler = cbs && cbs.onRealFix;
+        realFixErrHandler = cbs && cbs.onRealFixError;
+      }
     };
     var runFilter = {
       applyConfig: function (cfg) { dispatchBridge('push_rf', cfg); },
@@ -3340,6 +3462,10 @@
     geoShim.setCallbacks({
       onRealFix: function (lat, lon, acc, alt, spd, hdg) {
         passthrough.updateRealFix(lat, lon, acc, alt, spd, hdg);
+      },
+      onRealFixError: function (msg) {
+        passthrough.setRealFixError(msg);
+        if (uiHooks.onToast && msg) uiHooks.onToast(msg);
       }
     });
 
@@ -3888,8 +4014,8 @@
           if (pillRefs.dot) pillRefs.dot.className = 'dot ' + dotCls;
 
           var mainText = ptState.isTransitioningToReal
-            ? ('去真实 ' + Math.round(ptState.remainingTransitMeters) + 'm')
-            : (ptState.isRealLive ? '真实位置'
+            ? (ptState.hasRealFix ? ('去真实 ' + Math.round(ptState.remainingTransitMeters) + 'm') : '等待真实GPS')
+            : (ptState.isRealLive ? (ptState.hasRealFix ? '真实位置' : '等待真实GPS')
               : (ptState.isReturningToSim ? ('回模拟 ' + Math.round(ptState.remainingTransitMeters) + 'm')
                 : (snap.status === 'PLAYING' ? Number(eff.speed).toFixed(1) + ' m/s'
                   : (eff.active ? (snap.hasStaticPin ? '静态钉点' : '已驻留') : '未加载路线'))));
@@ -3958,6 +4084,17 @@
           return m >= 1000 ? (m / 1000).toFixed(2) + ' km' : Math.round(m) + ' m';
         }
 
+        function realAlertText(ptState) {
+          var base = '当前处于真实位置通道。点击「继续并回归模拟」或「返回模拟位置」后，将保持当前速度平滑追回原轨迹。';
+          if (ptState.hasRealFix && ptState.realTargetLat != null && ptState.realTargetLon != null) {
+            var line = base + ' 真实 GPS 目标：' + Number(ptState.realTargetLat).toFixed(5) + ', ' + Number(ptState.realTargetLon).toFixed(5) + '（精度 ±' + Math.round(ptState.realFixAccuracy || 0) + ' m）';
+            if ((ptState.realFixAccuracy || 0) > 65) line += '，精度较差，建议确认 iOS「精确位置」已开启';
+            return line;
+          }
+          if (ptState.realFixError) return base + ' ' + ptState.realFixError;
+          return base + ' 正在获取 Safari 原生 GPS 坐标，请稍候...';
+        }
+
         function renderSheetBody() {
           if (!isExpanded) return;
           var data = store.get();
@@ -3977,7 +4114,7 @@
             ];
             sheetBody.innerHTML = [
               ptState.isUsingRealLocation
-                ? '<div class="alert">当前处于真实位置通道。点击「继续并回归模拟」或「返回模拟位置」后，将保持当前速度平滑追回原轨迹。</div>'
+                ? '<div class="alert" id="ctrl-real-alert">' + escHtml(realAlertText(ptState)) + '</div>'
                 : (ptState.isReturningToSim
                   ? '<div class="warn-box">正在按配置速度回归模拟路线（剩余约 ' + Math.round(ptState.remainingTransitMeters) + ' m）' + (ptState.willResumeOnArrival ? '，到达后将自动继续回放。' : '，到达后保持驻留。') + '</div>'
                   : ''),
@@ -4442,6 +4579,10 @@
             var seekEl = shadow.getElementById('ctrl-seek');
             if (seekEl && document.activeElement !== seekEl) {
               seekEl.value = Math.round(snap.progress * 1000);
+            }
+            var realAlertEl = shadow.getElementById('ctrl-real-alert');
+            if (realAlertEl && ptState && ptState.isUsingRealLocation) {
+              realAlertEl.textContent = realAlertText(ptState);
             }
             var bridgeEl = shadow.getElementById('ctrl-bridge-badge');
             if (bridgeEl) {

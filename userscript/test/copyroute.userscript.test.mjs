@@ -12,7 +12,7 @@ const cr = require(scriptPath);
 test('Userscript metadata and hygiene checks', () => {
   assert.ok(scriptSrc.includes('// ==UserScript=='));
   assert.ok(scriptSrc.includes('// @name         CopyRoute'));
-  assert.ok(scriptSrc.includes('// @version      1.2.8'));
+  assert.ok(scriptSrc.includes('// @version      1.2.9'));
   assert.ok(scriptSrc.includes('// @run-at       document-start'));
   assert.ok(scriptSrc.includes('// @inject-into  page'));
   assert.ok(scriptSrc.includes('// @grant        GM_getValue'));
@@ -216,11 +216,32 @@ test('RealLocationPassthrough bidirectional equal-speed pursuit and auto-resume'
   assert.equal(pt.getState().phase, 'INACTIVE');
   assert.equal(eng.getSnapshot().status, 'PLAYING');
 
-  // disable() immediately exits real-location mode
+  // disable() immediately exits real-location mode and clears stale realTargetWgs
   pt.enableRealLocation();
   assert.equal(pt.getState().isUsingRealLocation, true);
+  assert.equal(pt.getState().hasRealFix, false);
   pt.disable();
   assert.equal(pt.getState().phase, 'INACTIVE');
+  assert.equal(pt.getState().hasRealFix, false);
+
+  // Coarse accuracy (>200m) is rejected when no prior fix exists and sets realFixError
+  pt.enableRealLocation();
+  pt.updateRealFix(41.7690, 123.4200, 350, 40, 0, 0);
+  assert.equal(pt.getState().hasRealFix, false);
+  assert.ok(pt.getState().realFixError.includes('350m'));
+
+  // Sudden GPS jump (>15m) during REAL_LIVE steps smoothly instead of teleporting in 1 tick
+  pt.disable();
+  eng.stop();
+  const ptNoSim = cr.RealLocationPassthrough.create(cr.PlaybackEngine.create({ fixedSpeedMps: 5.0, speedFluctuation: 0, jitterMeters: 0 }));
+  ptNoSim.enableRealLocation();
+  ptNoSim.updateRealFix(41.7650, 123.4140, 8, 40, 0, 0);
+  assert.equal(ptNoSim.getState().phase, 'REAL_LIVE');
+  assert.equal(ptNoSim.getState().hasRealFix, true);
+  ptNoSim.updateRealFix(41.7662, 123.4140, 8, 40, 0, 0); // ~133m jump
+  now += 1000;
+  const stepped = ptNoSim.tick(now);
+  assert.ok(stepped.currentWgs.lat < 41.7652, 'REAL_LIVE sudden GPS jump must step smoothly');
 });
 
 test('NeuRunFilterEngine URL gate, JSON.parse hook, minKeepPerZone=2 guard, and Vuex hooks', () => {
@@ -408,4 +429,107 @@ test('installMainWorldCore breaks out across Isolated World and patches prototyp
     detail: JSON.stringify({ enabled: true, excludedIds: [9], minKeepPerZone: 2 })
   }));
   assert.deepEqual(vmData.point_list.map((p) => p.vena_point_id), [10, 11]);
+});
+
+test('installMainWorldCore clamps pause dtSec jump guard, guards getCurrentPosition, and retries native GPS watch', () => {
+  const listeners = new Map();
+  const realFixes = [];
+  const realErrors = [];
+  const doc = {
+    hidden: false,
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      const list = listeners.get(ev.type) || [];
+      list.forEach((fn) => fn(ev));
+    }
+  };
+  let nextIv = 1;
+  const intervals = new Map();
+  const timeouts = [];
+  const watchOpts = [];
+  const watchErrCbs = [];
+  let kickCount = 0;
+
+  const origRealNow = Date.now;
+  let fakeNow = 1700000000000;
+  Date.now = () => fakeNow;
+  try {
+    const proto = {
+      getCurrentPosition(ok, err, opts) {
+        if (opts && opts.maximumAge === 0) {
+          kickCount++;
+          ok({ coords: { latitude: 41.7623, longitude: 123.4126, accuracy: 8 }, timestamp: fakeNow });
+        } else if (ok) {
+          ok({ coords: { latitude: 41.7623, longitude: 123.4126, accuracy: 10 }, timestamp: fakeNow });
+        }
+      },
+      watchPosition(ok, err, opts) {
+        watchOpts.push(opts);
+        watchErrCbs.push(err);
+        return watchOpts.length;
+      },
+      clearWatch() {}
+    };
+    const geoInstance = Object.create(proto);
+    const fakeWin = {
+      document: doc,
+      location: { href: 'https://webvpn.neu.edu.cn/bdlp_h5_fitness_test/run' },
+      navigator: { geolocation: geoInstance },
+      setTimeout: (fn) => { timeouts.push(fn); return timeouts.length; },
+      clearTimeout: () => {},
+      setInterval: (fn) => { const id = nextIv++; intervals.set(id, fn); return id; },
+      clearInterval: (id) => { intervals.delete(id); },
+      CustomEvent: class { constructor(t, init) { this.type = t; this.detail = init?.detail; } }
+    };
+
+    doc.addEventListener('jg_ch:real_fix', (ev) => realFixes.push(JSON.parse(ev.detail)));
+    doc.addEventListener('jg_ch:real_fix_err', (ev) => realErrors.push(JSON.parse(ev.detail)));
+
+    const serialized = new Function('return (' + cr.installMainWorldCore.toString() + ')')();
+    serialized(fakeWin, 'jg_ch', { spoofEnabled: true }, { enabled: false });
+
+    const delivered = [];
+    geoInstance.watchPosition((p) => delivered.push(p));
+    doc.dispatchEvent(new fakeWin.CustomEvent('jg_ch:push_loc', {
+      detail: JSON.stringify({ active: true, spoofEnabled: true, useRealLocation: false, latitude: 41.7630, longitude: 123.4100, speed: 2.8 })
+    }));
+    assert.equal(delivered.length, 1);
+
+    // Simulate 30s background pause then sudden 120m jump -> must NOT teleport in 1 callback
+    fakeNow += 30000;
+    doc.dispatchEvent(new fakeWin.CustomEvent('jg_ch:push_loc', {
+      detail: JSON.stringify({ active: true, spoofEnabled: true, useRealLocation: false, latitude: 41.7641, longitude: 123.4100, speed: 2.8 })
+    }));
+    assert.equal(delivered.length, 1, '120m jump after 30s pause must enter bridge instead of teleporting');
+
+    // getCurrentPosition must also not teleport ahead to 41.7641 while lastDelivered is at 41.7630
+    let gcPos = null;
+    geoInstance.getCurrentPosition((p) => { gcPos = p; });
+    timeouts.slice(-1).forEach((fn) => fn());
+    assert.ok(gcPos && gcPos.coords.latitude < 41.7632);
+
+    // Step bridge interval (last registered interval after NEU rfIv) to verify smooth progression
+    const bridgeFns = Array.from(intervals.values());
+    assert.ok(bridgeFns.length >= 1);
+    bridgeFns[bridgeFns.length - 1]();
+    assert.equal(delivered.length, 2);
+    assert.ok(delivered[1].coords.latitude > 41.7630 && delivered[1].coords.latitude < 41.7632);
+
+    // startWatch kick-starts immediate fix + retries with standard accuracy on timeout (code 3)
+    const baseWatchCount = watchOpts.length;
+    doc.dispatchEvent(new fakeWin.CustomEvent('jg_ch:native_ctrl', { detail: JSON.stringify({ cmd: 'startWatch' }) }));
+    assert.equal(kickCount, 1);
+    assert.equal(realFixes.length, 1);
+    assert.equal(watchOpts.length, baseWatchCount + 1);
+    assert.equal(watchOpts[baseWatchCount].enableHighAccuracy, true);
+    watchErrCbs[baseWatchCount]({ code: 3 });
+    assert.equal(realErrors.length, 1);
+    assert.equal(watchOpts.length, baseWatchCount + 2);
+    assert.equal(watchOpts[baseWatchCount + 1].enableHighAccuracy, false);
+  } finally {
+    Date.now = origRealNow;
+  }
 });
